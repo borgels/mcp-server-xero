@@ -1,7 +1,7 @@
 import { createServer as createHttpServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { API_KEY_HEADER, XeroClient, XeroTokenError, type XeroClientOptions } from '../src/xero/client.js';
+import { API_KEY_HEADER, REFRESH_NOT_KEPT, XeroClient, XeroTokenError, type XeroClientOptions } from '../src/xero/client.js';
 import { accessTokenFor, CLIENT_ID, CLIENT_SECRET, TENANT, TOKEN_URL, rotatedFor, g, withToken } from './helpers.js';
 import { XeroHttpError, parseRetryAfterMs, redactSecrets, SecretRedactor } from '../src/errors.js';
 import { USER_AGENT } from '../src/version.js';
@@ -750,13 +750,42 @@ describe('OAuth with the refresh token', () => {
     expect(c.redactor.redact(REFRESH)).not.toContain(REFRESH);
   });
 
-  it('keeps a host callback that throws from failing the call', async () => {
-    const { fetchImpl } = oauthFetch([() => tokenAnswer('access-token-first-000000', { refresh_token: 'refresh-token-rotated-9876' })]); // gitleaks:allow (a test value, not a token)
+  it('sends nothing to the API when the host cannot keep the rotated refresh token, and offers it again next time', async () => {
+    const seen: string[] = [];
+    let fail = true;
+    const { fetchImpl, apiCalls, tokenCalls } = oauthFetch([
+      () => tokenAnswer('access-token-first-000000', { refresh_token: 'refresh-token-rotated-9876' }), // gitleaks:allow (a test value, not a token)
+      () => tokenAnswer('access-token-second-00000', { refresh_token: 'refresh-token-rotated-5432' }), // gitleaks:allow (a test value, not a token)
+    ]);
     const c = client(fetchImpl, {
-      onRefreshToken: () => {
-        throw new Error('host store down');
+      onRefreshToken: async token => {
+        seen.push(token);
+        if (fail) throw new Error('host store down');
       },
     });
-    await expect(c.get('/x')).resolves.toEqual({ data: [] });
+    await expect(c.get('/x')).rejects.toThrow(REFRESH_NOT_KEPT);
+    expect(apiCalls).toHaveLength(0);
+    fail = false;
+    await c.get('/x');
+    expect(tokenCalls).toHaveLength(2);
+    expect(new URLSearchParams(String(tokenCalls[1]?.init?.body)).get('refresh_token')).toBe('refresh-token-rotated-9876'); // gitleaks:allow (a test value, not a token)
+    expect(seen).toEqual(['refresh-token-rotated-9876', 'refresh-token-rotated-5432']); // gitleaks:allow (a test value, not a token)
+    expect(apiCalls).toHaveLength(1);
+  });
+
+  it('waits for the host to keep the rotated refresh token before the request is sent', async () => {
+    const order: string[] = [];
+    const { fetchImpl } = oauthFetch([() => tokenAnswer('access-token-first-000000', { refresh_token: 'refresh-token-rotated-9876' })], () => { // gitleaks:allow (a test value, not a token)
+      order.push('api');
+      return { data: [] };
+    });
+    const c = client(fetchImpl, {
+      onRefreshToken: async () => {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        order.push('kept');
+      },
+    });
+    await c.get('/x');
+    expect(order).toEqual(['kept', 'api']);
   });
 });

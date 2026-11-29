@@ -168,6 +168,23 @@ describe('invoices', () => {
     expect((result.structuredContent as { invoice: Record<string, unknown> }).invoice.InvoiceID).toBe(g(3));
   });
 
+  it('creates only a draft sales invoice with create_invoice_draft, whatever the input says', async () => {
+    const { gw, calls } = fake({ [`PUT ${API}/Invoices`]: { body: { Invoices: [invoice(g(3))] } } });
+    const result = await gw.callTool('create_invoice_draft', { contactId: g(21), date: '2026-11-20', lines: [line] });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    expect(calls()[0]!.body).toMatchObject({ Invoices: [{ Contact: { ContactID: g(21) }, Type: 'ACCREC', Status: 'DRAFT' }] });
+    // A type or a status in the input is not one of the tool's fields: it is refused, never sent.
+    const { gw: other, fetchImpl } = fake({});
+    for (const extra of [{ type: 'ACCPAY' }, { status: 'AUTHORISED' }, { invoiceNumber: 'INV-1' }] as Array<Record<string, string>>) {
+      const refused = await other.callTool('create_invoice_draft', { contactId: g(21), lines: [line], ...extra });
+      if (!refused.isError) throw new Error(`accepted ${JSON.stringify(extra)}`);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const spec = xeroToolCatalog.find(t => t.name === 'create_invoice_draft')!;
+    expect(spec.change).toMatchObject({ action: 'create', record: 'invoice', movesMoney: false });
+    expect(Object.keys(spec.inputSchema.properties as object)).not.toContain('status');
+  });
+
   it('refuses a line without a text or an item, and a status that voids', async () => {
     const { gw, fetchImpl } = fake({});
     expect((await gw.callTool('create_invoice', { type: 'ACCREC', contactId: g(21), lines: [{ quantity: 1 }] })).isError).toBe(true);

@@ -265,6 +265,7 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
   list_invoices: { type: 'ACCREC', from: '2026-01-01', to: '2026-03-31', statuses: ['AUTHORISED'] },
   get_invoice: { invoiceId: g(3) },
   create_invoice: { type: 'ACCREC', contactId: g(21), lines: [line] },
+  create_invoice_draft: { contactId: g(21), lines: [line] },
   update_invoice: { invoiceId: g(3), reference: 'Ny reference' },
   approve_invoice: { invoiceId: g(3) },
   delete_invoice_draft: { invoiceId: g(3) },

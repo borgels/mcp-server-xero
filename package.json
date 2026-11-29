@@ -1,6 +1,6 @@
 {
   "name": "mcp-server-xero",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "mcpName": "io.github.borgels/mcp-server-xero",
   "description": "Unofficial MCP server for Xero accounting: invoices, bills, contacts, payments, quotes, purchase orders, journals and reports.",
   "type": "module",

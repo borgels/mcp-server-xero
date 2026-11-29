@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- New tool `xero_create_invoice_draft`: a sales invoice (ACCREC) as a draft and nothing else. Its type and status are
+  fixed, so a host can give it to a role that makes invoice drafts without letting that role approve an invoice or
+  make a bill.
+- The host keeps a rotated refresh token before anything else is sent: `onRefreshToken` is awaited, and a callback
+  that fails fails the call with nothing sent to the API (before, the call went on and a failed save was ignored).
+  For the standalone server this means a call fails when the new token cannot be written to `XERO_REFRESH_TOKEN_FILE`.
+
 ## 0.1.0
 
 First version, built from Xero's public OpenAPI document for the Accounting API.

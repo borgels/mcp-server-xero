@@ -176,6 +176,9 @@ export function writeBodyRefusal(body: unknown, depth = 0): string | undefined {
 
 /** An access token is renewed this long before it expires. */
 const TOKEN_EARLY_RENEWAL_MS = 60_000;
+/** The error when the host could not keep the refresh token Xero rotated to. Nothing was sent to the API. */
+export const REFRESH_NOT_KEPT =
+  'Refused: the new refresh token from Xero could not be kept by the host, so nothing was sent to Xero. Retry the call.';
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -458,29 +461,32 @@ export class XeroClient implements UpstreamClient {
         : 1_800;
     // Earlier access tokens stay redacted for two renewals: one renewed early, or dropped after a 401, may still be
     // valid, and errors in flight may hold it. Older ones have expired and are let go.
-    const previous = this.access?.token;
     this.redactor.addSecret(token);
-    if (previous && previous !== token) {
-      this.retired.push(previous);
-      while (this.retired.length > 2) this.redactor.removeSecret(this.retired.shift() as string);
-    }
-    this.access = { token, expiresAt: this.now() + expiresIn * 1000 };
     const rotated = value.refresh_token;
     if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
       // Xero rotates refresh tokens: the new one is used from now on, and both stay redacted.
       this.redactor.addSecret(rotated);
       this.refreshToken = rotated;
-      try {
-        const stored: unknown = this.onRefreshToken?.(rotated);
-        // A host that stores the token asynchronously: a rejected promise must not become an unhandled
-        // rejection (which ends a Node process). The token is in use in memory either way.
-        if (stored && typeof (stored as Promise<void>).then === 'function') {
-          (stored as Promise<void>).then(undefined, () => undefined);
+      // The host keeps the new token before anything else is sent: a change Xero carried out while the host lost the
+      // token it now depends on would leave the connection unusable after the call. A host that cannot keep it gets an
+      // error, nothing is sent, and the access token is not taken into use, so the next call renews and offers the new
+      // token again.
+      if (this.onRefreshToken) {
+        try {
+          await this.onRefreshToken(rotated);
+        } catch {
+          throw new Error(REFRESH_NOT_KEPT);
         }
-      } catch {
-        // A host's callback failing does not fail the call; the token is in use in memory.
       }
     }
+    // Only a token taken into use retires the one before it, so a renewal whose token the host could not keep never
+    // pushes the token still in use out of the redaction.
+    const previous = this.access?.token;
+    if (previous && previous !== token) {
+      this.retired.push(previous);
+      while (this.retired.length > 2) this.redactor.removeSecret(this.retired.shift() as string);
+    }
+    this.access = { token, expiresAt: this.now() + expiresIn * 1000 };
     return token;
   }
 
