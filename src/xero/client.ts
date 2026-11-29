@@ -461,12 +461,7 @@ export class XeroClient implements UpstreamClient {
         : 1_800;
     // Earlier access tokens stay redacted for two renewals: one renewed early, or dropped after a 401, may still be
     // valid, and errors in flight may hold it. Older ones have expired and are let go.
-    const previous = this.access?.token;
     this.redactor.addSecret(token);
-    if (previous && previous !== token) {
-      this.retired.push(previous);
-      while (this.retired.length > 2) this.redactor.removeSecret(this.retired.shift() as string);
-    }
     const rotated = value.refresh_token;
     if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
       // Xero rotates refresh tokens: the new one is used from now on, and both stay redacted.
@@ -483,6 +478,13 @@ export class XeroClient implements UpstreamClient {
           throw new Error(REFRESH_NOT_KEPT);
         }
       }
+    }
+    // Only a token taken into use retires the one before it, so a renewal whose token the host could not keep never
+    // pushes the token still in use out of the redaction.
+    const previous = this.access?.token;
+    if (previous && previous !== token) {
+      this.retired.push(previous);
+      while (this.retired.length > 2) this.redactor.removeSecret(this.retired.shift() as string);
     }
     this.access = { token, expiresAt: this.now() + expiresIn * 1000 };
     return token;

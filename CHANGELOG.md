@@ -7,6 +7,7 @@
   make a bill.
 - The host keeps a rotated refresh token before anything else is sent: `onRefreshToken` is awaited, and a callback
   that fails fails the call with nothing sent to the API (before, the call went on and a failed save was ignored).
+  For the standalone server this means a call fails when the new token cannot be written to `XERO_REFRESH_TOKEN_FILE`.
 
 ## 0.1.0
 
