@@ -268,7 +268,8 @@ export async function allocateCreditNote(
   requireStatus(await currentCreditNote(client, input.creditNoteId), ['AUTHORISED'], 'credit note', 'allocated');
   requireStatus(await currentInvoice(client, input.invoiceId), ['AUTHORISED'], 'invoice', 'allocated to');
   const answer = await client.put(recordPath('CreditNotes', input.creditNoteId, 'creditNoteId', '/Allocations'), {
-    Allocations: [compact({ Invoice: { InvoiceID: input.invoiceId.toLowerCase() }, Amount: input.amount, Date: input.date })],
+    // Xero needs the date on an allocation: today (UTC) unless one is given.
+    Allocations: [{ Invoice: { InvoiceID: input.invoiceId.toLowerCase() }, Amount: input.amount, Date: input.date ?? new Date().toISOString().slice(0, 10) }],
   });
   return { allocation: created(answer, 'Allocations') };
 }
