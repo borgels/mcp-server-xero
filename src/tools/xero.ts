@@ -548,6 +548,25 @@ export const XERO_TOOLS: ToolDefinition[] = [
     handler: async (client, input) => createInvoice(client, input),
   }),
   defineTool({
+    name: 'xero_create_invoice_draft',
+    title: 'Create draft sales invoice (Xero)',
+    description: `Create a sales invoice (ACCREC) to a customer as a draft, and only that: it cannot be a bill, cannot be submitted or approved, and nothing is e-mailed. For a role that makes invoice drafts that someone else approves and sends. ${WRITE_NOTE}`,
+    inputShape: {
+      contactId: guid('The customer (from list_contacts).'),
+      ...documentShape,
+      dueDate: dateSchema.optional().describe('Due date, YYYY-MM-DD (default from the payment terms).'),
+      lines,
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Created draft sales invoice.',
+    upstream: [{ access: 'write', method: 'PUT', path: `${API}/Invoices` }],
+    change: change('create', 'invoice', { contactId: 'guid', date: 'date', lines: 'count' }),
+    check: all(linesCheck, input => period(input, 'date', 'dueDate')),
+    // Type and status are fixed here, never taken from the input.
+    handler: async (client, input) => createInvoice(client, { ...input, type: 'ACCREC', status: 'DRAFT' }),
+  }),
+  defineTool({
     name: 'xero_update_invoice',
     title: 'Update draft invoice or bill (Xero)',
     description: `Change an invoice or bill that is a draft or waiting for approval; refused for one that is approved, paid or sent. Lines given replace all lines. The answer holds the old values under before. ${WRITE_NOTE}`,
