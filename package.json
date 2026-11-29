@@ -1,8 +1,8 @@
 {
   "name": "mcp-server-xero",
-  "version": "0.5.0",
+  "version": "0.1.0",
   "mcpName": "io.github.borgels/mcp-server-xero",
-  "description": "Unofficial MCP server for the Xero API.",
+  "description": "Unofficial MCP server for Xero accounting: invoices, bills, contacts, payments, quotes, purchase orders, journals and reports.",
   "type": "module",
   "main": "./dist/transports/stdio.js",
   "exports": {
@@ -38,9 +38,12 @@
   "keywords": [
     "mcp",
     "model-context-protocol",
-    "xero"
+    "xero",
+    "accounting",
+    "bookkeeping",
+    "invoices"
   ],
-  "author": "",
+  "author": "Borgels",
   "license": "FSL-1.1-ALv2",
   "engines": {
     "node": ">=22"

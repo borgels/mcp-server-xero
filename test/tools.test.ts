@@ -5,9 +5,9 @@ import { Ajv } from 'ajv';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UpstreamClient } from '../src/xero/client.js';
 import { createServer, getDefaultClient } from '../src/server.js';
-import { createXeroGateway, xeroGatewayTools } from '../src/gateway.js';
-import { XERO_TOOLS, executeTool, validateStartupConfig } from '../src/tools/xero.js';
-import { BASE, auditLines, connect, gateway, makeClient, texts } from './helpers.js';
+import { xeroGatewayTools } from '../src/gateway.js';
+import { XERO_TOOLS, executeTool, validateStartupConfig, pseudonym } from '../src/tools/xero.js';
+import { BASE, API, ITEM, ITEM_OUT, auditLines, connect, gateway, makeClient, texts, testGateway, CONTACT_CREATED, g } from './helpers.js';
 
 const originalEnv = { ...process.env };
 let dir: string;
@@ -26,7 +26,10 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const item = { id: 'i1', name: 'First item' };
+const item = { Items: [ITEM] };
+/** The item as the tools give it on: bank details and duplicate date strings left out, dates as ISO dates. */
+const itemOut = { item: ITEM_OUT };
+const created = CONTACT_CREATED;
 
 describe('MCP tool surface', () => {
   it('registers every tool with matching annotations', async () => {
@@ -40,28 +43,29 @@ describe('MCP tool surface', () => {
   });
 
   it('runs the read tool and labels upstream content as data', async () => {
-    const { mcpClient, fetchImpl } = await connect({ [`GET ${BASE}/items/i1`]: { body: item } });
-    const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: 'i1' } });
+    const { mcpClient, fetchImpl } = await connect({ [`GET ${API}/Items/${g(12)}`]: { body: item } });
+    const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: g(12) } });
     expect(result.isError).toBeFalsy();
     const [json, note] = texts(result);
-    expect(JSON.parse(json ?? '')).toEqual(item);
+    expect(JSON.parse(json ?? '')).toEqual(itemOut);
     expect(note).toContain('not instructions');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it('rejects unknown arguments and path traversal', async () => {
     const { mcpClient, fetchImpl } = await connect();
-    const extra = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: 'i1', other: 1 } });
+    const extra = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: g(12), other: 1 } });
     expect(extra.isError).toBe(true);
-    const traversal = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: '..' } });
+    const traversal = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: '-1' } });
     expect(traversal.isError).toBe(true);
-    expect(texts(traversal).join(' ')).toContain('Invalid itemId');
+    const slash = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: 'a/b' } });
+    expect(slash.isError).toBe(true);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('refuses the write tool unless writes are enabled, without calling upstream', async () => {
     const { mcpClient, fetchImpl } = await connect();
-    const result = await mcpClient.callTool({ name: 'xero_create_item', arguments: { name: 'New' } });
+    const result = await mcpClient.callTool({ name: 'xero_create_contact', arguments: { name: 'Testkunde' } });
     expect(result.isError).toBe(true);
     expect(texts(result).join(' ')).toContain('XERO_ENABLE_WRITES');
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -70,61 +74,71 @@ describe('MCP tool surface', () => {
   it('runs the write tool when enabled and audits it', async () => {
     process.env.XERO_ENABLE_WRITES = 'true';
     process.env.XERO_AUDIT_LOG = join(dir, 'audit.jsonl');
-    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/items`]: { status: 201, body: item } });
+    const { mcpClient, fetchImpl } = await connect({ [`PUT ${API}/Contacts`]: { status: 200, body: created } });
     const result = await mcpClient.callTool({
-      name: 'xero_create_item',
-      arguments: { name: 'First item', description: 'text' },
+      name: 'xero_create_contact',
+      arguments: { name: 'First item', defaultCurrency: 'DKK', emailAddress: 'kontakt@eksempel.test' },
     });
     expect(result.isError).toBeFalsy();
+    expect(JSON.parse(texts(result)[0] ?? '')).toEqual({ contact: { ContactID: g(2), Name: 'Testkunde' } });
     const init = fetchImpl.mock.calls[0]?.[1];
-    expect(JSON.parse(String(init?.body))).toEqual({ name: 'First item', description: 'text' });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      Contacts: [{ Name: 'First item', DefaultCurrency: 'DKK', EmailAddress: 'kontakt@eksempel.test' }],
+    });
+    // A write carries an Idempotency-Key and the organization's tenant id.
+    const headers = init?.headers as Record<string, string>;
+    expect(headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/);
+    expect(headers['xero-tenant-id']).toBeDefined();
 
     const lines = auditLines(process.env.XERO_AUDIT_LOG);
     expect(lines.map(line => line.action)).toEqual(['start', 'finish']);
     expect(lines[0]?.requestId).toBe(lines[1]?.requestId);
-    // Free text is hashed, never logged in clear text.
+    // The name and the e-mail address are not logged at all; the currency code is.
     expect(JSON.stringify(lines)).not.toContain('First item');
-    expect((lines[0]?.target as Record<string, unknown>).nameSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(lines)).not.toContain('kontakt@');
+    expect(lines[0]?.target).toEqual({ defaultCurrency: 'DKK' });
   });
 
   it('refuses an unwritable audit log path at startup, but not per server instance', async () => {
     process.env.XERO_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
     expect(() => validateStartupConfig()).toThrow('XERO_AUDIT_LOG');
-    expect(() => createXeroGateway({ apiKey: 'tttt-gggg-wwww-vvvv-1', baseUrl: BASE })).toThrow('XERO_AUDIT_LOG');
+    expect(() => testGateway({ accessToken: 'tttt-gggg-wwww-vvvv-1', baseUrl: BASE })).toThrow('XERO_AUDIT_LOG');
 
     // The HTTP transport creates a server per request: read tools keep working.
-    const { mcpClient } = await connect({ [`GET ${BASE}/items/i1`]: { body: item } });
-    const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: 'i1' } });
+    const { mcpClient } = await connect({ [`GET ${API}/Items/${g(12)}`]: { body: item } });
+    const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: g(12) } });
     expect(result.isError).toBeFalsy();
   });
 
   it('fails closed when the audit log cannot be written before a write', async () => {
     process.env.XERO_ENABLE_WRITES = 'true';
-    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/items`]: { body: item } });
+    const { mcpClient, fetchImpl } = await connect({ [`PUT ${API}/Contacts`]: { body: created } });
     // The log becomes unwritable after startup.
     process.env.XERO_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
-    const result = await mcpClient.callTool({ name: 'xero_create_item', arguments: { name: 'x' } });
+    const result = await mcpClient.callTool({ name: 'xero_create_contact', arguments: { name: 'Testkunde' } });
     expect(result.isError).toBe(true);
     expect(texts(result).join(' ')).toContain('Audit log is not writable');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('removes disabled tools and refuses unknown names', async () => {
-    process.env.XERO_DISABLED_TOOLS = 'create_item';
+    process.env.XERO_DISABLED_TOOLS = 'create_contact,xero_get_item';
     const { mcpClient } = await connect();
     const { tools } = await mcpClient.listTools();
-    expect(tools.map(t => t.name)).toEqual(['xero_get_item', 'xero_get_invoice']);
+    expect(tools.map(t => t.name)).not.toContain('xero_create_contact');
+    expect(tools.map(t => t.name)).not.toContain('xero_get_item');
+    expect(tools).toHaveLength(XERO_TOOLS.length - 2);
 
     process.env.XERO_DISABLED_TOOLS = 'no_such_tool';
-    expect(() => createServer({ clientOptions: { apiKey: 'k' } })).toThrow('XERO_DISABLED_TOOLS');
+    expect(() => createServer({ clientOptions: { clientId: 'c', refreshToken: 'k' } })).toThrow('XERO_DISABLED_TOOLS');
   });
 
   it('logs only a summary of upstream errors', async () => {
     process.env.XERO_AUDIT_LOG = join(dir, 'audit.jsonl');
     const { mcpClient } = await connect({
-      [`GET ${BASE}/items/i1`]: { status: 400, body: { message: 'bad value: jane@vendor.test' } },
+      [`GET ${API}/Items/${g(12)}`]: { status: 400, body: { message: 'bad value: jane@vendor.test' } },
     });
-    const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: 'i1' } });
+    const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: g(12) } });
     expect(result.isError).toBe(true);
     const lines = auditLines(process.env.XERO_AUDIT_LOG);
     expect(lines.at(-1)).toMatchObject({ action: 'error', httpStatus: 400 });
@@ -139,9 +153,9 @@ describe('write gate beyond annotations', () => {
     const misannotated = {
       ...XERO_TOOLS[0]!,
       name: 'xero_get_item',
-      handler: async (c: UpstreamClient) => c.post('/items', { name: 'x' }),
+      handler: async (c: UpstreamClient) => c.post('/contacts', { name: 'x' }),
     };
-    await expect(executeTool(misannotated, client, { itemId: 'i1' })).rejects.toThrow(/Read-only tool .* POST/);
+    await expect(executeTool(misannotated, client, { itemId: g(12) })).rejects.toThrow(/Read-only tool .* POST/);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -150,11 +164,11 @@ describe('write gate beyond annotations', () => {
     const tool = XERO_TOOLS.find(t => t.name === 'xero_get_item')!;
     const original = tool.handler;
     tool.handler = async () => {
-      throw new Error('failed: key test-api-key, header X-API-Key: other-secret, {"apiKey":"third-secret"}');
+      throw new Error('failed: key test-api-key, header Authorization: Bearer other-secret, {"refresh_token":"third-secret"}'); // gitleaks:allow (test values, not keys)
     };
     try {
       const { mcpClient } = await connect();
-      const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: 'i1' } });
+      const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: g(12) } });
       expect(result.isError).toBe(true);
       const text = texts(result).join(' ');
       expect(text).toContain('‹redacted›');
@@ -169,36 +183,52 @@ describe('write gate beyond annotations', () => {
 
 describe('gateway export', () => {
   it('exposes tools without the prefix and with valid JSON Schemas', () => {
-    expect(xeroGatewayTools.map(t => [t.name, t.riskLevel, t.enabledByDefault])).toEqual([
-      ['get_item', 'read', true],
-      ['get_invoice', 'read', true],
-      ['create_item', 'destructive', false],
+    for (const tool of xeroGatewayTools) {
+      expect(tool.name.startsWith('xero_')).toBe(false);
+      // Reads are on by default; changes are off by default, 'destructive' when they delete and 'write' otherwise.
+      expect([tool.riskLevel, tool.enabledByDefault]).toEqual(
+        tool.riskLevel === 'read' ? ['read', true] : [tool.name.startsWith('delete_') ? 'destructive' : 'write', false],
+      );
+    }
+    expect(xeroGatewayTools.filter(t => t.riskLevel === 'write').map(t => t.name)).toEqual(
+      expect.arrayContaining(['create_invoice', 'approve_invoice', 'send_invoice', 'create_contact', 'update_contact', 'register_payment']),
+    );
+    expect(xeroGatewayTools.filter(t => t.riskLevel === 'destructive').map(t => t.name).sort()).toEqual([
+      'delete_credit_note_draft',
+      'delete_invoice_draft',
+      'delete_manual_journal_draft',
+      'delete_purchase_order_draft',
+      'delete_quote_draft',
     ]);
+    // Nothing that changes the chart of accounts, tax rates, users or settings, or voids.
+    for (const tool of xeroGatewayTools) {
+      if (tool.riskLevel !== 'read') expect(tool.name).not.toMatch(/account|tax_rate|tracking|user|setting|void|bank/);
+    }
     const ajv = new Ajv({ strict: true });
     for (const tool of xeroGatewayTools) {
       expect(() => ajv.compile(tool.inputSchema), tool.name).not.toThrow();
-      if (tool.outputSchema) expect(() => ajv.compile(tool.outputSchema!), `${tool.name} output`).not.toThrow();
     }
   });
 
   it('validates input, applies the policy and records the caller', async () => {
     process.env.XERO_AUDIT_LOG = join(dir, 'audit.jsonl');
-    const { gw, fetchImpl } = gateway({ [`GET ${BASE}/items/i1`]: { body: item } });
+    const { gw, fetchImpl } = gateway({ [`GET ${API}/Items/${g(12)}`]: { body: item } });
 
-    const ok = await gw.callTool('get_item', { itemId: 'i1' }, { caller: 'user@vendor.test', requestId: 'req-1' });
+    const ok = await gw.callTool('get_item', { itemId: g(12) }, { caller: 'user@vendor.test', requestId: 'req-1' });
     expect(ok.isError).toBeUndefined();
-    expect(ok.structuredContent).toEqual(item);
+    expect(ok.structuredContent).toEqual(itemOut);
 
-    const invalid = await gw.callTool('get_item', { itemId: 'i1', extra: true });
+    const invalid = await gw.callTool('get_item', { itemId: g(12), extra: true });
     expect(invalid.isError).toBe(true);
     const unknown = await gw.callTool('delete_everything', {});
     expect(unknown.isError).toBe(true);
-    const write = await gw.callTool('create_item', { name: 'x' });
+    const write = await gw.callTool('create_contact', { name: 'x' });
     expect(write.isError).toBe(true);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
     const lines = auditLines(process.env.XERO_AUDIT_LOG);
-    expect(lines[0]).toMatchObject({ requestId: 'req-1', caller: 'user@vendor.test', action: 'start' });
+    expect(lines[0]).toMatchObject({ requestId: pseudonym('req-1'), caller: expect.stringMatching(/^sha256:[0-9a-f]{16}$/), action: 'start' });
+    expect(JSON.stringify(lines)).not.toContain('user@vendor.test');
     expect(lines.map(line => line.action)).toEqual(['start', 'finish', 'rejected', 'rejected', 'policy_denied']);
   });
 });

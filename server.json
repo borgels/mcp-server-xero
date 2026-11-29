@@ -2,34 +2,48 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.borgels/mcp-server-xero",
   "title": "Xero",
-  "description": "Unofficial MCP server for the Xero API.",
+  "description": "Unofficial MCP server for Xero accounting: invoices, bills, contacts, payments and reports.",
   "repository": {
     "url": "https://github.com/borgels/mcp-server-xero",
     "source": "github"
   },
-  "version": "0.5.0",
+  "version": "0.1.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "mcp-server-xero",
-      "version": "0.5.0",
+      "version": "0.1.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "name": "XERO_API_KEY",
-          "description": "API key for the Xero API.",
+          "name": "XERO_TENANT_ID",
+          "description": "The organization's tenant id (a GUID from https://api.xero.com/connections).",
+          "isRequired": true
+        },
+        {
+          "name": "XERO_CLIENT_ID",
+          "description": "Client id of the Xero app (OAuth 2.0 web app).",
+          "isRequired": true
+        },
+        {
+          "name": "XERO_CLIENT_SECRET",
+          "description": "Client secret of the Xero app.",
           "isRequired": true,
           "isSecret": true
         },
         {
-          "name": "XERO_BASE_URL",
-          "description": "Base URL of the Xero API.",
-          "isRequired": true,
-          "placeholder": "https://api.vendor.test/v1"
+          "name": "XERO_REFRESH_TOKEN",
+          "description": "Refresh token from connecting the organization. Xero replaces it at every renewal.",
+          "isSecret": true
+        },
+        {
+          "name": "XERO_REFRESH_TOKEN_FILE",
+          "description": "File that holds the refresh token; the server writes each new one back to it.",
+          "format": "filepath"
         },
         {
           "name": "XERO_ENABLE_WRITES",
