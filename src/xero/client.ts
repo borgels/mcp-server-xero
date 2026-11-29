@@ -1,26 +1,64 @@
+import { randomUUID } from 'node:crypto';
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
-import { XeroHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import { XeroHttpError, XeroTokenError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
 import { USER_AGENT } from '../version.js';
+import { isTenantId } from './values.js';
 
+export { XeroTokenError };
+
+/**
+ * How the client gets its access token: Xero's OAuth 2.0 authorization code
+ * flow for a web app (https://developer.xero.com/documentation/guides/oauth2/auth-flow).
+ * A person with access to the organization connects it to the app once (with
+ * `offline_access`); the host keeps the refresh token from that and the
+ * organization's tenant id from https://api.xero.com/connections. The client
+ * exchanges the refresh token, with the app's client id and secret as Basic
+ * credentials, at identity.xero.com for an access token of 30 minutes. Xero
+ * hands out a new refresh token at every renewal and the old one stops working
+ * (after a grace period of 30 minutes), so the client gives the new one to the
+ * host at once (`onRefreshToken`).
+ */
 export interface XeroClientOptions {
-  /** API key. When omitted, read from XERO_API_KEY in `credentialEnv`. */
-  apiKey?: string;
-  /** API base URL. When omitted, read from XERO_BASE_URL in `credentialEnv`. */
-  baseUrl?: string;
   /**
-   * Where omitted credentials (apiKey, baseUrl) are read from. Defaults to
-   * process.env for the standalone server. The gateway passes `{}`, so an
-   * embedded instance only ever uses the credentials it was given.
+   * The organization (tenant) in Xero: its tenant id, a GUID, as
+   * https://api.xero.com/connections lists it. Sent as `xero-tenant-id` on
+   * every API request; no tool can choose another. When omitted, read from
+   * XERO_TENANT_ID in `credentialEnv`.
+   */
+  tenantId?: string;
+  /** The app's client id. When omitted, read from XERO_CLIENT_ID. */
+  clientId?: string;
+  /** The app's client secret. A secret. When omitted, read from XERO_CLIENT_SECRET. */
+  clientSecret?: string;
+  /** The refresh token the connection gave. A secret. When omitted, read from XERO_REFRESH_TOKEN. */
+  refreshToken?: string;
+  /**
+   * Called when the token endpoint answers with a refresh token that differs
+   * from the one in use (Xero rotates it at every renewal). The client uses
+   * the new one from then on; a host that stores tokens must save it here, or
+   * the connection is lost when the old one expires.
+   */
+  onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  /** API base URL (default https://api.xero.com; env XERO_BASE_URL). */
+  baseUrl?: string;
+  /** Token endpoint (default https://identity.xero.com/connect/token; env XERO_TOKEN_URL). */
+  tokenUrl?: string;
+  /**
+   * Where omitted credentials are read from. Defaults to process.env for the
+   * standalone server. The gateway passes `{}`, so an embedded instance only
+   * ever uses the credentials it was given.
    */
   credentialEnv?: Env;
   fetchImpl?: typeof fetch;
   /** Per-attempt timeout covering headers and body (default 30 s, env XERO_TIMEOUT_MS). */
   timeoutMs?: number;
-  /** Maximum number of concurrent upstream requests from this client (default 4, env XERO_MAX_CONCURRENCY). */
+  /** Maximum number of concurrent upstream requests from this client (default 4, env XERO_MAX_CONCURRENCY; Xero allows 5). */
   maxConcurrency?: number;
+  /** Most API requests this client sends in any 60 seconds (default 55, env XERO_MAX_CALLS_PER_MINUTE; Xero allows 60). */
+  maxCallsPerMinute?: number;
   /** Largest successful response body read, in bytes (default 10 MB, env XERO_MAX_RESPONSE_BYTES). */
   maxResponseBytes?: number;
-  /** Total attempts for idempotent GETs on 429/502/503/504 and transient network errors (default 3). */
+  /** Total attempts for GETs on 429/502/503/504 and transient network errors, and for writes on 429 (default 3). */
   maxAttempts?: number;
   /** Base delay of the exponential backoff between retries (default 500 ms). */
   retryBaseDelayMs?: number;
@@ -30,33 +68,130 @@ export interface XeroClientOptions {
    * the response is returned to the caller instead.
    */
   retryBudgetMs?: number;
-  /** Allow a base URL outside UPSTREAM_HOST_SUFFIXES (env XERO_ALLOW_CUSTOM_BASE_URL=true). */
+  /** Allow hosts other than Xero's (env XERO_ALLOW_CUSTOM_BASE_URL=true). Loopback http is always allowed for mocks. */
   allowCustomBaseUrl?: boolean;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Injectable for tests: the clock used for the access token's lifetime and the rate limit. */
+  now?: () => number;
+  /** Injectable for tests: the Idempotency-Key of a write (default a random UUID per write). */
+  newIdempotencyKey?: () => string;
 }
 
-export type QueryValue = string | number | boolean | null | undefined;
+export type QueryValue = string | number | boolean | null | undefined | readonly (string | number)[];
 
-type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+type HttpMethod = 'GET' | 'POST' | 'PUT';
 
-/** Header that carries the API key. Change it to match the upstream API; error text redaction follows it. */
-export const API_KEY_HEADER = 'X-API-Key';
+/** The header that carries the access token ("Authorization: Bearer ..."); error text redaction follows it. */
+export const API_KEY_HEADER = 'Authorization';
+/** The header that names the organization on every API request. */
+export const TENANT_HEADER = 'xero-tenant-id';
+
+/** The API host and the token host from Xero's documentation (exact host match, no subdomains). */
+export const API_HOST = 'api.xero.com';
+export const TOKEN_HOST = 'identity.xero.com';
+
+export const DEFAULT_BASE_URL = `https://${API_HOST}`;
+export const DEFAULT_TOKEN_URL = `https://${TOKEN_HOST}/connect/token`;
+
+/** The Accounting API, relative to the base URL. */
+export const ACCOUNTING = '/api.xro/2.0';
+/** The list of organizations the connection covers, relative to the base URL. Sent without a tenant id. */
+export const CONNECTIONS_PATH = '/connections';
+
+const GUID = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+
+/** One allowed write: the method and the path after /api.xro/2.0, `{guid}` a GUID segment. */
+const write = (method: 'POST' | 'PUT', rest: string) => ({
+  method,
+  path: new RegExp(`^/api\\.xro/2\\.0${rest.replaceAll('{guid}', GUID)}$`),
+});
 
 /**
- * Hosts the API key may be sent to (exact host or any subdomain), e.g.
- * ['api.vendor.com']. Empty: any https host. Loopback http is always allowed
- * for local mocks.
+ * The only writes the client sends: method and path (relative to the base
+ * URL). Anything else is refused before it is sent, whatever a tool or a
+ * policy says. Never sent: the chart of accounts (/Accounts), tax rates,
+ * tracking categories, bank transfers, batch payments, users, the
+ * organization's settings, a DELETE of any kind, and any path that names a
+ * record by something other than a GUID.
  */
-export const UPSTREAM_HOST_SUFFIXES: readonly string[] = [];
+export const ALLOWED_WRITES: ReadonlyArray<{ method: 'POST' | 'PUT'; path: RegExp }> = [
+  write('PUT', '/Contacts'),
+  write('POST', '/Contacts/{guid}'),
+  write('PUT', '/Invoices'),
+  write('POST', '/Invoices/{guid}'),
+  write('POST', '/Invoices/{guid}/Email'),
+  write('PUT', '/CreditNotes'),
+  write('POST', '/CreditNotes/{guid}'),
+  write('PUT', '/CreditNotes/{guid}/Allocations'),
+  write('PUT', '/Payments'),
+  write('PUT', '/Quotes'),
+  write('POST', '/Quotes/{guid}'),
+  write('PUT', '/PurchaseOrders'),
+  write('POST', '/PurchaseOrders/{guid}'),
+  write('PUT', '/ManualJournals'),
+  write('POST', '/ManualJournals/{guid}'),
+  write('PUT', '/Items'),
+  write('POST', '/Items/{guid}'),
+  write('PUT', '/(?:Invoices|CreditNotes|BankTransactions|Contacts|ManualJournals|Quotes|PurchaseOrders)/{guid}/Attachments/[^/]{1,300}'),
+];
+
+/**
+ * Keys that never go into a write body, at any depth: bank details (on a
+ * contact, `BankAccountDetails` and `BatchPayments`; on an account,
+ * `BankAccountNumber`). The tool schemas never build them; this is the last
+ * check before anything is sent.
+ */
+export const FORBIDDEN_WRITE_KEYS: ReadonlySet<string> = new Set([
+  'BankAccountDetails',
+  'BankAccountNumber',
+  'BankAccountName',
+  'BatchPayments',
+  'BankAccountType',
+]);
+
+/** A status no write sends: voiding a document that was approved, sent or posted is not done here. */
+export const FORBIDDEN_WRITE_STATUSES: ReadonlySet<string> = new Set(['VOIDED']);
+
+/** Why a write body was refused, or undefined. Looks at every key and every `Status` at any depth. */
+export function writeBodyRefusal(body: unknown, depth = 0): string | undefined {
+  if (depth > 20 || body === null || typeof body !== 'object') return undefined;
+  if (Array.isArray(body)) {
+    for (const entry of body) {
+      const refusal = writeBodyRefusal(entry, depth + 1);
+      if (refusal) return refusal;
+    }
+    return undefined;
+  }
+  for (const [key, value] of Object.entries(body)) {
+    if (FORBIDDEN_WRITE_KEYS.has(key)) return 'Refused: this server never sends bank details to Xero.';
+    if (key === 'Status' && typeof value === 'string' && FORBIDDEN_WRITE_STATUSES.has(value.toUpperCase())) {
+      return 'Refused: this server never voids a document in Xero.';
+    }
+    const refusal = writeBodyRefusal(value, depth + 1);
+    if (refusal) return refusal;
+  }
+  return undefined;
+}
+
+/** An access token is renewed this long before it expires. */
+const TOKEN_EARLY_RENEWAL_MS = 60_000;
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
+/** The largest file a write sends (Xero takes attachments up to 25 MB, https://developer.xero.com/documentation/api/accounting/attachments). */
+export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+/**
+ * A write is sent again only on 429: Xero did not take the request, and the
+ * retry carries the same Idempotency-Key, so Xero would not do it twice even
+ * if it had. A write that timed out, failed on the network or got a 5xx is
+ * never sent again.
+ */
+const WRITE_RETRYABLE_STATUS = new Set([429]);
 /** Largest delay accepted by Node timers. */
 const MAX_TIMER_MS = 2_147_483_647;
-/** Error codes (on `error.cause`) of connection-level failures worth retrying. */
 /** System error codes a network error may name: a fixed list, so no other text from a cause is ever shown. */
 const SHOWN_NETWORK_CODES: ReadonlySet<string> = new Set([
   'ECONNRESET',
@@ -79,6 +214,7 @@ const SHOWN_NETWORK_CODES: ReadonlySet<string> = new Set([
   'ERR_TLS_CERT_ALTNAME_INVALID',
 ]);
 
+/** Error codes (on `error.cause`) of connection-level failures worth retrying. */
 const TRANSIENT_NETWORK_CODES = new Set([
   'ECONNRESET',
   'ECONNREFUSED',
@@ -101,9 +237,13 @@ const TRANSIENT_NETWORK_CODES = new Set([
  * depend on tool annotations alone.
  */
 export interface UpstreamClient {
+  /** The organization every API request names (a GUID; empty when none was given, and then nothing is sent). */
+  readonly tenantId: string;
   get<T>(path: string, query?: Record<string, QueryValue>): Promise<T>;
   post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
-  patch<T>(path: string, body?: unknown): Promise<T>;
+  put<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
+  /** PUT a file as the raw body (an attachment). */
+  putBytes<T>(path: string, bytes: Uint8Array, contentType: string, query?: Record<string, QueryValue>): Promise<T>;
 }
 
 /**
@@ -116,50 +256,83 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
     throw new Error(`Read-only tool ${toolName} attempted an upstream ${method}; refused.`);
   };
   return {
+    tenantId: client.tenantId,
     get: (path, query) => client.get(path, query),
     post: refuse('POST'),
-    patch: refuse('PATCH'),
+    put: refuse('PUT'),
+    putBytes: refuse('PUT'),
   };
 }
 
+/** The Basic credentials of the app: base64 of `clientId:clientSecret`. */
+export function basicCredentials(clientId: string, clientSecret: string): string {
+  return Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64');
+}
+
+/** The body of one request: JSON, or a file's bytes with its type. */
+type RequestBody = { json: unknown } | { bytes: Uint8Array; contentType: string };
+
 /**
- * Client for the upstream API. Authenticates with a single API key header.
+ * Client for the Xero Accounting API. The access token comes from a refresh
+ * token (see XeroClientOptions) and is sent as a Bearer token, with the
+ * organization's tenant id in `xero-tenant-id`. The access token is kept in
+ * memory, renewed a minute before it expires, and renewed once when the API
+ * answers 401.
  *
- * Redirects are never followed, so the key cannot be forwarded to another
- * origin. Idempotent GETs are retried with backoff on throttling, gateway
- * errors and transient network failures; other methods are never retried.
- * A missing API key or base URL only fails when a request is made, so the
+ * Redirects are never followed, so no token can be forwarded to another
+ * origin. GETs are retried with backoff on throttling, gateway errors and
+ * transient network failures; a write carries an Idempotency-Key and is sent
+ * again only on 429 (see WRITE_RETRYABLE_STATUS). At most 4 requests run at
+ * once and at most 55 are sent in any minute (Xero's limits are 5 and 60 per
+ * organization). Missing credentials only fail when a request is made, so the
  * tool list can be read without credentials.
  *
- * Each client owns a SecretRedactor holding its own key and key header;
- * errors raised by the client, and the audit and tool results of calls
- * made through it, are redacted with it.
+ * Each client owns a SecretRedactor holding its client secret, its refresh
+ * token, the Basic credentials made from them and the access token in use;
+ * errors raised by the client, and the audit and tool results of calls made
+ * through it, are redacted with it.
  */
 export class XeroClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
-  private readonly apiKey?: string;
-  readonly baseUrl?: string;
+  readonly tenantId: string;
+  private readonly clientId?: string;
+  private readonly clientSecret?: string;
+  private refreshToken?: string;
+  private readonly onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  readonly baseUrl: string;
+  private readonly tokenUrl: string;
+  private access?: { token: string; expiresAt: number };
+  private readonly retired: string[] = [];
+  private pendingToken?: Promise<string>;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   private readonly maxAttempts: number;
   private readonly retryBaseDelayMs: number;
   private readonly retryBudgetMs: number;
+  private readonly maxCallsPerMinute: number;
+  private readonly sent: number[] = [];
   private readonly semaphore: Semaphore;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly now: () => number;
+  private readonly newIdempotencyKey: () => string;
 
   constructor(options: XeroClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
-    this.apiKey = options.apiKey ?? readEnvString('XERO_API_KEY', credentialEnv);
-    this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.apiKey);
-    const baseUrl = options.baseUrl ?? readEnvString('XERO_BASE_URL', credentialEnv);
-    if (baseUrl !== undefined) {
-      this.baseUrl = trimTrailingSlash(baseUrl);
-      assertSafeBaseUrl(
-        this.baseUrl,
-        options.allowCustomBaseUrl ?? readEnvBoolean('XERO_ALLOW_CUSTOM_BASE_URL', false),
-      );
-    }
+    const tenantId = (options.tenantId ?? readEnvString('XERO_TENANT_ID', credentialEnv) ?? '').trim();
+    // The tenant id goes into every API request: a GUID, or nothing is sent (see request()).
+    this.tenantId = isTenantId(tenantId) ? tenantId.toLowerCase() : '';
+    this.clientId = options.clientId ?? readEnvString('XERO_CLIENT_ID', credentialEnv);
+    this.clientSecret = options.clientSecret ?? readEnvString('XERO_CLIENT_SECRET', credentialEnv);
+    this.refreshToken = options.refreshToken ?? readEnvString('XERO_REFRESH_TOKEN', credentialEnv);
+    this.onRefreshToken = options.onRefreshToken;
+    this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.clientSecret).addSecret(this.refreshToken);
+    if (this.clientId && this.clientSecret) this.redactor.addSecret(basicCredentials(this.clientId, this.clientSecret));
+    const allowCustom = options.allowCustomBaseUrl ?? readEnvBoolean('XERO_ALLOW_CUSTOM_BASE_URL', false);
+    this.baseUrl = trimTrailingSlash(options.baseUrl ?? readEnvString('XERO_BASE_URL', credentialEnv) ?? DEFAULT_BASE_URL);
+    assertSafeUrl(this.baseUrl, API_HOST, 'XERO_BASE_URL', allowCustom);
+    this.tokenUrl = options.tokenUrl ?? readEnvString('XERO_TOKEN_URL', credentialEnv) ?? DEFAULT_TOKEN_URL;
+    assertSafeUrl(this.tokenUrl, TOKEN_HOST, 'XERO_TOKEN_URL', allowCustom);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'XERO_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
     this.maxResponseBytes = intOption(
@@ -170,13 +343,14 @@ export class XeroClient implements UpstreamClient {
       1,
       MAX_RESPONSE_BYTES_LIMIT,
     );
-    this.semaphore = new Semaphore(
-      intOption('maxConcurrency', options.maxConcurrency, 'XERO_MAX_CONCURRENCY', 4, 1, 64),
-    );
+    this.semaphore = new Semaphore(intOption('maxConcurrency', options.maxConcurrency, 'XERO_MAX_CONCURRENCY', 4, 1, 5));
+    this.maxCallsPerMinute = intOption('maxCallsPerMinute', options.maxCallsPerMinute, 'XERO_MAX_CALLS_PER_MINUTE', 55, 1, 60);
     this.maxAttempts = intOption('maxAttempts', options.maxAttempts, undefined, 3, 1, 10);
     this.retryBaseDelayMs = intOption('retryBaseDelayMs', options.retryBaseDelayMs, undefined, 500, 0, 60_000);
     this.retryBudgetMs = intOption('retryBudgetMs', options.retryBudgetMs, undefined, 10_000, 0, 600_000);
     this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    this.now = options.now ?? Date.now;
+    this.newIdempotencyKey = options.newIdempotencyKey ?? randomUUID;
   }
 
   async get<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
@@ -184,91 +358,244 @@ export class XeroClient implements UpstreamClient {
   }
 
   async post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>('POST', this.buildUrl(path, query), body);
+    return this.request<T>('POST', this.buildUrl(path, query), { json: body ?? {} });
   }
 
-  async patch<T>(path: string, body?: unknown): Promise<T> {
-    return this.request<T>('PATCH', this.buildUrl(path), body);
+  async put<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
+    return this.request<T>('PUT', this.buildUrl(path, query), { json: body ?? {} });
   }
 
+  async putBytes<T>(path: string, bytes: Uint8Array, contentType: string, query?: Record<string, QueryValue>): Promise<T> {
+    if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new Error(`Refused: a file sent to Xero may be at most ${MAX_UPLOAD_BYTES} bytes.`);
+    return this.request<T>('PUT', this.buildUrl(path, query), { bytes, contentType });
+  }
+
+  /** A query value that is a list is sent as one comma-separated value, as Xero takes lists (Statuses, IDs, ContactIDs). */
   buildUrl(path: string, query?: Record<string, QueryValue>): string {
-    if (!this.baseUrl) {
-      throw new Error('Missing XERO_BASE_URL. Set it in the MCP server environment.');
-    }
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
     const url = new URL(`${this.baseUrl}${normalizedPath}`);
-
     for (const [key, value] of Object.entries(query ?? {})) {
-      if (value === undefined || value === null || value === '') {
-        continue;
-      }
-      url.searchParams.set(key, String(value));
+      if (value === undefined || value === null || value === '') continue;
+      url.searchParams.set(key, Array.isArray(value) ? value.join(',') : String(value));
     }
-
     return url.toString();
   }
 
-  private headers(): Record<string, string> {
-    if (!this.apiKey) {
-      throw new Error('Missing XERO_API_KEY. Set it in the MCP server environment.');
+  /** The access token in use, renewed when it is about to expire. One renewal at a time per client. */
+  private async accessToken(): Promise<string> {
+    if (this.access && this.access.expiresAt - TOKEN_EARLY_RENEWAL_MS > this.now()) return this.access.token;
+    this.pendingToken ??= this.renewAccessToken().finally(() => {
+      this.pendingToken = undefined;
+    });
+    return this.pendingToken;
+  }
+
+  /** Forget the access token (after a 401), so the next request renews it. */
+  private dropAccessToken(token: string): void {
+    if (this.access?.token === token) {
+      this.access = undefined;
     }
+  }
+
+  /** The token request: a refresh-token grant, form-encoded, with the app's Basic credentials. */
+  private tokenRequest(): RequestInit {
+    if (!this.clientId) throw new Error('Missing XERO_CLIENT_ID. Set it in the MCP server environment.');
+    if (!this.clientSecret) throw new Error('Missing XERO_CLIENT_SECRET. Set it in the MCP server environment.');
+    if (!this.refreshToken) throw new Error('Missing XERO_REFRESH_TOKEN. Set it in the MCP server environment.');
     return {
-      Accept: 'application/json',
-      'User-Agent': USER_AGENT,
-      [API_KEY_HEADER]: this.apiKey,
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Basic ${basicCredentials(this.clientId, this.clientSecret)}`,
+      },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: this.refreshToken }).toString(),
     };
   }
 
-  private async request<T>(method: HttpMethod, url: string, body?: unknown): Promise<T> {
-    const headers = this.headers();
-    const init: RequestInit = { method, headers };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
-
-    return this.execute(method, url, init, async response => {
+  /**
+   * POST to the token endpoint. The answer must hold an access_token;
+   * expires_in (seconds) sets its lifetime (30 minutes when absent, as
+   * documented). A new refresh_token replaces the one in use.
+   */
+  private async renewAccessToken(): Promise<string> {
+    const init = this.tokenRequest();
+    const answer = await this.execute('POST', this.tokenUrl, init, false, async response => {
       if (isRedirect(response.status)) {
         await discardBody(response);
-        throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method, url)), {
+        throw new UpstreamRedirectError(redirectRefusedMessage(response, 'POST', this.tokenUrl), {
           status: response.status,
           requestId: requestIdFrom(response.headers),
         });
       }
-
       if (!response.ok) {
-        // The body is the vendor's text: it is never read into an error, a result or an audit record.
+        // The body is the token service's text: never read into an error.
         await discardBody(response);
+        if (response.status === 400 || response.status === 401) {
+          throw new XeroTokenError(response.status, requestIdFrom(response.headers));
+        }
         throw new XeroHttpError({
           status: response.status,
-          url: describeUrl(url),
+          url: describeUrl(this.tokenUrl),
           retryAfter: response.headers.get('retry-after') ?? undefined,
           requestId: requestIdFrom(response.headers),
         });
       }
-
-      return (await readResponseBody(response, this.maxResponseBytes)) as T;
+      return readResponseBody(response, this.maxResponseBytes);
     });
+    const value = answer && typeof answer === 'object' && !Array.isArray(answer) ? (answer as Record<string, unknown>) : {};
+    const token = value.access_token;
+    if (typeof token !== 'string' || !/^[\x21-\x7e]{16,16384}$/.test(token)) {
+      throw new Error('Xero answered the token request without an access token. Nothing in the answer was used.');
+    }
+    if (value.token_type !== undefined && (typeof value.token_type !== 'string' || value.token_type.toLowerCase() !== 'bearer')) {
+      throw new Error('Xero answered the token request with another token type than Bearer. Nothing in the answer was used.');
+    }
+    const expiresIn =
+      typeof value.expires_in === 'number' && Number.isInteger(value.expires_in) && value.expires_in > 0 && value.expires_in <= 86_400
+        ? value.expires_in
+        : 1_800;
+    // Earlier access tokens stay redacted for two renewals: one renewed early, or dropped after a 401, may still be
+    // valid, and errors in flight may hold it. Older ones have expired and are let go.
+    const previous = this.access?.token;
+    this.redactor.addSecret(token);
+    if (previous && previous !== token) {
+      this.retired.push(previous);
+      while (this.retired.length > 2) this.redactor.removeSecret(this.retired.shift() as string);
+    }
+    this.access = { token, expiresAt: this.now() + expiresIn * 1000 };
+    const rotated = value.refresh_token;
+    if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
+      // Xero rotates refresh tokens: the new one is used from now on, and both stay redacted.
+      this.redactor.addSecret(rotated);
+      this.refreshToken = rotated;
+      try {
+        const stored: unknown = this.onRefreshToken?.(rotated);
+        // A host that stores the token asynchronously: a rejected promise must not become an unhandled
+        // rejection (which ends a Node process). The token is in use in memory either way.
+        if (stored && typeof (stored as Promise<void>).then === 'function') {
+          (stored as Promise<void>).then(undefined, () => undefined);
+        }
+      } catch {
+        // A host's callback failing does not fail the call; the token is in use in memory.
+      }
+    }
+    return token;
   }
 
   /**
-   * Run one logical request: limit concurrency, apply the timeout, and retry
-   * idempotent GETs on retryable statuses and transient network errors
-   * within the retry budget. `handle` runs while the concurrency slot is
-   * held, so body reads count against it.
+   * Keep to Xero's limit of calls a minute: wait for a free place in the last
+   * 60 seconds if that fits in the retry budget, else refuse with our own text.
+   */
+  private async takeRateSlot(): Promise<void> {
+    for (;;) {
+      const now = this.now();
+      while (this.sent.length > 0 && (this.sent[0] as number) <= now - 60_000) this.sent.shift();
+      if (this.sent.length < this.maxCallsPerMinute) {
+        this.sent.push(now);
+        return;
+      }
+      const wait = (this.sent[0] as number) + 60_000 - now;
+      if (wait > this.retryBudgetMs) {
+        throw new Error(
+          `Xero allows 60 calls a minute per organization, and this connection has used ${this.maxCallsPerMinute} in the last minute. Wait a minute and retry.`,
+        );
+      }
+      await this.sleep(wait);
+    }
+  }
+
+  private async request<T>(method: HttpMethod, url: string, body?: RequestBody): Promise<T> {
+    const pathname = new URL(url).pathname.slice(new URL(`${this.baseUrl}/`).pathname.length - 1);
+    if (method !== 'GET') {
+      // The fixed list of writes: anything else is refused before any token is put in a header.
+      if (!ALLOWED_WRITES.some(entry => entry.method === method && entry.path.test(pathname))) {
+        throw new Error(`Refused: ${method} to that Xero path is not among the writes this server sends.`);
+      }
+      const refusal = body && 'json' in body ? writeBodyRefusal(body.json) : undefined;
+      if (refusal) throw new Error(refusal);
+    }
+    const isConnections = pathname === CONNECTIONS_PATH;
+    if (!isConnections && !this.tenantId) throw new Error('Missing or invalid XERO_TENANT_ID. Set it in the MCP server environment.');
+    // One key per logical write, kept across a retry on 429 and a renewed token, so Xero never does it twice.
+    const idempotencyKey = method === 'GET' ? undefined : this.newIdempotencyKey();
+    // A 401 means the access token was not accepted and nothing was done: renew it once and send again.
+    for (let attempt = 1; ; attempt += 1) {
+      const token = await this.accessToken();
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+        [API_KEY_HEADER]: `Bearer ${token}`,
+      };
+      // The organization is the instance's own on every API request; no input can name another.
+      if (!isConnections) headers[TENANT_HEADER] = this.tenantId;
+      if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+      const init: RequestInit = { method, headers };
+      if (body && 'json' in body) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body.json);
+      } else if (body) {
+        headers['Content-Type'] = body.contentType;
+        init.body = body.bytes as unknown as RequestInit['body'];
+      }
+      const result = await this.execute(method, url, init, true, async response => {
+        if (isRedirect(response.status)) {
+          await discardBody(response);
+          throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method, url)), {
+            status: response.status,
+            requestId: requestIdFrom(response.headers),
+          });
+        }
+        if (response.status === 401 && attempt === 1) {
+          await discardBody(response);
+          return { unauthorised: true as const };
+        }
+        if (!response.ok) {
+          // The body is Xero's text: it is never read into an error, a result or an audit record.
+          await discardBody(response);
+          throw new XeroHttpError({
+            status: response.status,
+            url: describeUrl(url),
+            retryAfter: response.headers.get('retry-after') ?? undefined,
+            requestId: requestIdFrom(response.headers),
+            rateLimitProblem: response.headers.get('x-rate-limit-problem'),
+          });
+        }
+        return { body: (await readResponseBody(response, this.maxResponseBytes)) as T };
+      });
+      if ('unauthorised' in result) {
+        this.dropAccessToken(token);
+        continue;
+      }
+      return result.body;
+    }
+  }
+
+  /**
+   * Run one logical request: limit concurrency and calls a minute, apply the
+   * timeout, and retry GETs on retryable statuses and transient network
+   * errors, and writes on 429 only, within the retry budget. `handle` runs
+   * while the concurrency slot is held, so body reads count against it.
    */
   private async execute<R>(
     method: HttpMethod,
     url: string,
     init: RequestInit,
+    countsAgainstLimit: boolean,
     handle: (response: Response) => Promise<R>,
   ): Promise<R> {
-    const maxAttempts = method === 'GET' ? this.maxAttempts : 1;
+    const isRead = method === 'GET';
+    const retryable = isRead ? RETRYABLE_STATUS : WRITE_RETRYABLE_STATUS;
+    // The token request is a POST that does nothing in the organization: retried like a read on 429 and 5xx.
+    const tokenRequest = !countsAgainstLimit;
+    const maxAttempts = this.maxAttempts;
     let slept = 0;
 
     for (let attempt = 1; ; attempt += 1) {
       const canRetry = attempt < maxAttempts;
       let delayMs: number | undefined;
+      if (countsAgainstLimit) await this.takeRateSlot();
       const release = await this.semaphore.acquire();
       try {
         const signal = AbortSignal.timeout(this.timeoutMs);
@@ -276,14 +603,15 @@ export class XeroClient implements UpstreamClient {
         try {
           response = await this.fetchImpl(url, { ...init, redirect: 'manual', signal });
         } catch (error) {
-          delayMs = canRetry && isTransientNetworkError(error) ? this.retryDelay(attempt, undefined, slept) : undefined;
+          // A write that may have reached Xero is never sent again.
+          delayMs = canRetry && (isRead || tokenRequest) && isTransientNetworkError(error) ? this.retryDelay(attempt, undefined, slept) : undefined;
           if (delayMs === undefined) {
             throw this.transportError(method, url, error);
           }
         }
 
         if (response) {
-          if (canRetry && RETRYABLE_STATUS.has(response.status)) {
+          if (canRetry && (tokenRequest ? RETRYABLE_STATUS : retryable).has(response.status) && !dayLimit(response)) {
             delayMs = this.retryDelay(attempt, parseRetryAfterMs(response.headers.get('retry-after')), slept);
           }
           if (delayMs === undefined) {
@@ -297,7 +625,7 @@ export class XeroClient implements UpstreamClient {
               if (!isTransientNetworkError(error)) {
                 throw error;
               }
-              delayMs = canRetry ? this.retryDelay(attempt, undefined, slept) : undefined;
+              delayMs = canRetry && (isRead || tokenRequest) ? this.retryDelay(attempt, undefined, slept) : undefined;
               if (delayMs === undefined) {
                 throw this.transportError(method, url, error);
               }
@@ -336,6 +664,11 @@ export class XeroClient implements UpstreamClient {
     const shown = typeof code === 'string' && SHOWN_NETWORK_CODES.has(code) ? ` (${code})` : '';
     return new Error(this.redactor.redact(`Network error calling the Xero API (${method})${shown}.`), { cause: error });
   }
+}
+
+/** A 429 for the day's limit: waiting seconds does not help, so it is not retried. */
+function dayLimit(response: Response): boolean {
+  return response.status === 429 && (response.headers.get('x-rate-limit-problem') ?? '').trim().toLowerCase() === 'day';
 }
 
 /** Option value if given (validated), else the environment variable (if any), else the default. */
@@ -393,7 +726,7 @@ function isRedirect(status: number): boolean {
 function redirectRefusedMessage(response: Response, method: HttpMethod, _url: string): string {
   return (
     `Xero API responded with a redirect (HTTP ${response.status}) for ${method}; ` +
-    'redirects are not followed. Check XERO_BASE_URL.'
+    'redirects are not followed. Check XERO_BASE_URL and XERO_TOKEN_URL.'
   );
 }
 
@@ -513,43 +846,28 @@ function trimTrailingSlash(value: string): string {
   return value.slice(0, end);
 }
 
-function assertSafeBaseUrl(baseUrl: string, allowCustomHost: boolean): void {
+/**
+ * A URL a token may be sent to: https on exactly `host` (Xero's documented
+ * host for it), no credentials, query or fragment. Loopback http is allowed
+ * for local mocks; another host only with allowCustomHost. The value is
+ * never quoted: it is configuration.
+ */
+function assertSafeUrl(value: string, host: string, name: string, allowCustomHost: boolean): void {
   let parsed: URL;
   try {
-    parsed = new URL(baseUrl);
+    parsed = new URL(value);
   } catch {
-    throw new ConfigError('XERO_BASE_URL is not a valid URL.');
+    throw new ConfigError(`${name} is not a valid URL.`);
   }
-
-  if (parsed.username || parsed.password || baseUrl.includes('?') || baseUrl.includes('#')) {
-    throw new ConfigError('XERO_BASE_URL must not contain credentials, a query string or a fragment.');
+  if (parsed.username || parsed.password || value.includes('?') || value.includes('#')) {
+    throw new ConfigError(`${name} must not contain credentials, a query string or a fragment.`);
   }
-
-  if (isLocalHost(parsed.hostname) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
-    return;
-  }
-
+  if (isLocalHost(parsed.hostname) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) return;
   if (parsed.protocol !== 'https:') {
-    throw new ConfigError(
-      // The scheme is not quoted: it is part of a configuration value.
-      'Refusing to send the API key over a scheme other than https://. Use https:// (loopback http:// is allowed for local mocks).',
-    );
+    throw new ConfigError(`Refusing to send a token over a scheme other than https://. ${name} must use https://.`);
   }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    UPSTREAM_HOST_SUFFIXES.length === 0 ||
-    allowCustomHost ||
-    UPSTREAM_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`))
-  ) {
-    return;
-  }
-
-  // The host is not quoted: it is a configuration value.
-  throw new ConfigError(
-    `Refusing to send the API key to that host: XERO_BASE_URL must be on ${UPSTREAM_HOST_SUFFIXES.join(', ')}. ` +
-      'Set XERO_ALLOW_CUSTOM_BASE_URL=true to allow another host.',
-  );
+  if (parsed.hostname.toLowerCase() === host || allowCustomHost) return;
+  throw new ConfigError(`Refusing to send a token to that host: ${name} must be on ${host}. Set XERO_ALLOW_CUSTOM_BASE_URL=true to allow another host.`);
 }
 
 function isLocalHost(hostname: string): boolean {

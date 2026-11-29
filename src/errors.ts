@@ -51,7 +51,7 @@ const BASE_PATTERNS: readonly RegExp[] = [
   headerPattern('x-api-key'),
   // Any scheme word (Bearer, Basic, Token, ...) followed by the credentials.
   /["']?authorization["']?\s*[:=]\s*["']?(?:[a-z][\w-]*\s+)?[^"',\s}]+/gi,
-  /(apiKey|XERO_API_KEY|api_key|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
+  /(refreshToken|refresh_token|XERO_REFRESH_TOKEN|clientSecret|client_secret|XERO_CLIENT_SECRET|apiKey|XERO_API_KEY|access_token|api_key|password)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
 ];
 
 /**
@@ -62,7 +62,21 @@ const BASE_PATTERNS: readonly RegExp[] = [
  * runs several tenants in one process never mixes their keys, and a tenant's
  * key is released with its instance. There is no process-wide registry.
  */
+/**
+ * The URL-encoded form of a value. encodeURIComponent throws on a lone
+ * surrogate (text that is not valid UTF-16); such a value is encoded as its
+ * well-formed copy instead, so registering a secret never throws.
+ */
+function uriForm(value: string): string {
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return encodeURIComponent(value.replace(/[\uD800-\uDFFF]/g, '\uFFFD'));
+  }
+}
+
 export class SecretRedactor {
+  private readonly values = new Set<string>();
   private readonly secrets = new Set<string>();
   private readonly fragments = new Set<string>();
   private readonly patterns: RegExp[] = [...BASE_PATTERNS];
@@ -72,12 +86,28 @@ export class SecretRedactor {
     if (!value || value.length < MIN_SECRET_LENGTH) {
       return this;
     }
-    for (const form of new Set([value, encodeURIComponent(value), JSON.stringify(value).slice(1, -1)])) {
+    this.values.add(value);
+    for (const form of new Set([value, uriForm(value), JSON.stringify(value).slice(1, -1)])) {
       this.secrets.add(form);
       for (let i = 0; i + FRAGMENT_LENGTH <= form.length; i += 1) {
         this.fragments.add(form.slice(i, i + FRAGMENT_LENGTH));
       }
     }
+    return this;
+  }
+
+  /**
+   * Stop redacting a value that is no longer a secret of this instance (an
+   * access token that was replaced). The other secrets, and their pieces,
+   * stay.
+   */
+  removeSecret(value: string): this {
+    if (!this.values.delete(value)) return this;
+    const remaining = [...this.values];
+    this.values.clear();
+    this.secrets.clear();
+    this.fragments.clear();
+    for (const secret of remaining) this.addSecret(secret);
     return this;
   }
 
@@ -157,12 +187,15 @@ function applyPatterns(value: string, patterns: readonly RegExp[]): string {
   );
 }
 
-/** Our own guidance per HTTP status. Replace or extend with the vendor's documented statuses. */
+/** Our own guidance per HTTP status. Nothing of the response body (Xero's problem details) is used. */
 const STATUS_HINTS: Record<number, string> = {
-  401: 'The API key was rejected (invalid or expired). The server operator must renew XERO_API_KEY.',
-  403: 'The API key has no access to this resource. Retrying will not help.',
-  404: 'The object was not found, or the API key has no access to it. Check the ids.',
-  429: 'The upstream API is throttling requests. Wait and retry later.',
+  400: 'Xero refused the input (a field missing, a status that does not allow it, or a value Xero does not accept). Check the ids, codes, dates and amounts. Nothing was changed.',
+  401: "Xero did not accept the app's access, also after a new access token. An administrator connects the organization to the app again.",
+  403: 'Xero refused access: the organization is no longer connected to the app, or the access does not cover this (scope). Retrying will not help.',
+  404: 'The object was not found in this organization. Check the ids.',
+  409: 'Xero refused the change because the object was changed in the meantime. Read it again and retry. Nothing was changed.',
+  429: 'Xero is throttling requests (60 a minute and 5,000 a day per organization, 5 at a time). Wait and retry later.',
+  503: 'Xero is not available for this organization right now (maintenance, or the organization is offline). Retry later.',
 };
 
 /**
@@ -178,8 +211,13 @@ export class XeroHttpError extends Error {
   /** The vendor's own id for the request, when a response header gives one as a UUID or hex id. */
   readonly requestId?: string;
 
-  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string }) {
-    super(httpErrorMessage(input.status, input.retryAfter));
+  /** On a 429 only: which of Xero's limits was reached, from the X-Rate-Limit-Problem header (a fixed list). */
+  readonly rateLimit?: RateLimitProblem;
+
+  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string; rateLimitProblem?: string | null }) {
+    const rateLimit = input.status === 429 ? rateLimitProblem(input.rateLimitProblem) : undefined;
+    super(httpErrorMessage(input.status, input.retryAfter, rateLimit));
+    this.rateLimit = rateLimit;
     this.name = 'XeroHttpError';
     this.status = input.status;
     this.url = describeUrl(input.url);
@@ -194,6 +232,7 @@ export class XeroHttpError extends Error {
  * header in front when it has one.
  */
 export const REQUEST_ID_HEADERS: readonly string[] = [
+  'xero-correlation-id',
   'x-request-id',
   'request-id',
   'x-correlation-id',
@@ -242,8 +281,28 @@ export interface FailureMetadata {
 }
 
 /**
- * A redirect the upstream API answered with, refused by the client. The message is our own (method and status,
- * never the Location, which is the vendor's text); the status and request id are kept for failureMetadata.
+ * The token endpoint refused the app's credentials (HTTP 400 or 401): our own text, nothing of the answer. It keeps
+ * the status and the token service's request id (only in the form such ids have).
+ */
+export class XeroTokenError extends Error {
+  readonly status: number;
+  /** The token service's own id for the request, when a response header gives one as a UUID or hex id. */
+  readonly requestId?: string;
+  constructor(status: number, requestId?: string) {
+    super(
+      `Xero refused the app's access (HTTP ${status}). The access may have been withdrawn or have expired; ` +
+        'a person with access to the organization connects it to the app again.',
+    );
+    this.name = 'XeroTokenError';
+    this.status = status;
+    this.requestId = vendorRequestId(requestId);
+  }
+}
+
+/**
+ * A redirect from the upstream API that the client refused to follow. The API answered with this 3xx status, so it
+ * is an HTTP failure of the vendor's and carries the status and request id like an HTTP error. The message is our own
+ * (never the Location, which is the vendor's text).
  */
 export class UpstreamRedirectError extends Error {
   readonly status: number;
@@ -263,19 +322,38 @@ export class UpstreamRedirectError extends Error {
  * refused, gives its status and request id.
  */
 export function failureMetadata(error: unknown): FailureMetadata | undefined {
-  if (!(error instanceof XeroHttpError) && !(error instanceof UpstreamRedirectError)) return undefined;
+  const fromUpstream =
+    error instanceof XeroHttpError || error instanceof XeroTokenError || error instanceof UpstreamRedirectError;
+  if (!fromUpstream) return undefined;
   const status = error.status;
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);
   return requestId === undefined ? { httpStatus: status } : { httpStatus: status, requestId };
 }
 
-/** The whole text of an HTTP error: status, our hint, and a parsed Retry-After in seconds. */
-export function httpErrorMessage(status: number, retryAfter?: string): string {
+/** Xero's limits, as its X-Rate-Limit-Problem header names them (https://developer.xero.com/documentation/guides/oauth2/limits/). */
+export type RateLimitProblem = 'minute' | 'day' | 'appminute' | 'concurrent';
+
+const RATE_LIMIT_TEXT: Record<RateLimitProblem, string> = {
+  minute: 'The limit of 60 calls a minute for this organization was reached.',
+  day: 'The limit of calls a day for this organization was reached; it resets within 24 hours.',
+  appminute: "The app's limit of calls a minute across all organizations was reached.",
+  concurrent: 'Too many calls at the same time for this organization (at most 5).',
+};
+
+/** The limit named by X-Rate-Limit-Problem, when it is one of Xero's documented values; anything else is dropped. */
+export function rateLimitProblem(value: string | null | undefined): RateLimitProblem | undefined {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return Object.hasOwn(RATE_LIMIT_TEXT, name) ? (name as RateLimitProblem) : undefined;
+}
+
+/** The whole text of an HTTP error: status, our hint, which limit was reached, and a parsed Retry-After in seconds. */
+export function httpErrorMessage(status: number, retryAfter?: string, rateLimit?: RateLimitProblem): string {
   const retryMs = parseRetryAfterMs(retryAfter);
   return [
     `Xero API request failed with HTTP ${status}`,
     Object.hasOwn(STATUS_HINTS, status) ? STATUS_HINTS[status] : undefined,
+    rateLimit === undefined ? undefined : RATE_LIMIT_TEXT[rateLimit],
     retryMs === undefined ? undefined : `retry-after=${Math.ceil(retryMs / 1000)}s`,
   ]
     .filter(Boolean)

@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ConfigError, readEnvBoolean, readEnvList } from '../config-env.js';
 import type { SecretRedactor } from '../errors.js';
-import type { ActAs } from '../act-as.js';
 
 /**
  * Server-side guards that apply to every tool call, whether it arrives over
@@ -44,6 +43,12 @@ export interface InstancePolicy {
    * throws refuses the write.
    */
   audit?: AuditSink;
+  /**
+   * Key for the pseudonym of the caller in audit records (HMAC-SHA-256). The
+   * caller a host passes is never logged in clear; without a key it is a
+   * plain SHA-256 pseudonym, which a list of guesses can reverse.
+   */
+  pseudonymKey?: string | Uint8Array;
 }
 
 /** An InstancePolicy, checked and normalised. */
@@ -51,14 +56,13 @@ export interface ResolvedInstancePolicy {
   readonly enableWrites: boolean;
   readonly disabledTools: ReadonlySet<string>;
   readonly audit?: AuditSink;
+  readonly pseudonymKey?: string | Uint8Array;
 }
 
 /** What one gateway call runs under: the host's policy (none: the environment applies) and the instance's redactor. */
 export interface CallScope {
   readonly policy?: ResolvedInstancePolicy;
   readonly redactor?: SecretRedactor;
-  /** The person the host makes this call for (src/act-as.ts), already checked. Never written to the audit. */
-  readonly actAs?: Readonly<ActAs>;
 }
 
 const callScope = new AsyncLocalStorage<CallScope>();
@@ -77,6 +81,10 @@ export function resolveInstancePolicy(policy: InstancePolicy, knownTools: readon
   if (policy.audit !== undefined && typeof policy.audit !== 'function') {
     throw new ConfigError('policy.audit must be a function');
   }
+  const key = policy.pseudonymKey;
+  if (key !== undefined && !((typeof key === 'string' || key instanceof Uint8Array) && key.length >= 32)) {
+    throw new ConfigError('policy.pseudonymKey must be a string of at least 32 characters or at least 32 bytes.');
+  }
   const known = new Set(knownTools);
   const disabled = new Set<string>();
   for (const [index, name] of (policy.disabledTools ?? []).entries()) {
@@ -90,6 +98,7 @@ export function resolveInstancePolicy(policy: InstancePolicy, knownTools: readon
     enableWrites: policy.enableWrites === true,
     disabledTools: disabled,
     ...(policy.audit ? { audit: policy.audit } : {}),
+    ...(policy.pseudonymKey ? { pseudonymKey: policy.pseudonymKey } : {}),
   });
 }
 
@@ -105,15 +114,6 @@ export function runInCallScope<T>(scope: CallScope, work: () => T): T {
 /** The host's policy of the call in progress, or undefined (the environment applies). */
 export function currentInstancePolicy(): ResolvedInstancePolicy | undefined {
   return callScope.getStore()?.policy;
-}
-
-/**
- * The person the call in progress is made for (src/act-as.ts), or undefined: outside a gateway call, or when the host
- * gave none. A handler that makes a change as the person finds their user by this email, and throws
- * ActAsRefusedError when there is none; it never falls back to the key's own user.
- */
-export function currentActAs(): Readonly<ActAs> | undefined {
-  return callScope.getStore()?.actAs;
 }
 
 /** The redactor of the instance whose call is in progress, if any. */

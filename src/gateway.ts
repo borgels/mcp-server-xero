@@ -1,6 +1,7 @@
 import { z } from 'zod/v4';
 import { UNTRUSTED_CONTENT_NOTE } from './xero/annotations.js';
-import { XeroClient, type XeroClientOptions } from './xero/client.js';
+import { basicCredentials, XeroClient, type XeroClientOptions } from './xero/client.js';
+import { isTenantId } from './xero/values.js';
 import {
   isToolDisabled,
   resolveInstancePolicy,
@@ -8,7 +9,6 @@ import {
   TOOL_PREFIX,
   type InstancePolicy,
 } from './xero/policy.js';
-import { ActAsRefusedError, actAsRefusalInForm, normaliseActAs, type ActAs, type ActAsRefusal } from './act-as.js';
 import { ConfigError } from './config-env.js';
 import { failureMetadata, formatUnknownError, redactDeep, SecretRedactor, vendorRequestId, type FailureMetadata } from './errors.js';
 import { fixedOutputs, withheldResult } from './fallbacks.js';
@@ -18,7 +18,12 @@ import {
   XERO_TOOLS,
   executeTool,
   findTool,
+  logFieldValue,
+  validateCall,
   validateStartupConfig,
+  type XeroChangeAction,
+  type XeroChangeRecord,
+  type XeroChangeSpec,
   type CallContext,
   type ToolDefinition,
   type UpstreamOperation,
@@ -31,9 +36,11 @@ import {
  * instance policy and audit are shared with the MCP server in
  * src/tools/xero.ts.
  *
- * Several gateway instances (for xero one per tenant) can run in one
- * process. Each instance uses only the credentials passed to
- * createXeroGateway (never XERO_API_KEY or XERO_BASE_URL from the
+ * One instance per Xero organization (tenant): every API request names the
+ * instance's tenant id in the `xero-tenant-id` header, and no tool input can
+ * name another. Several instances can run in one process. Each instance uses
+ * only the credentials passed to createXeroGateway (never XERO_TENANT_ID,
+ * XERO_CLIENT_ID, XERO_CLIENT_SECRET, XERO_REFRESH_TOKEN or the URLs from the
  * environment) and redacts errors with its own secrets only.
  *
  * Instance policy (writes, disabled tools, audit) comes from the host when it
@@ -43,15 +50,22 @@ import {
  * `policy` the instance uses the environment, as the MCP server does. Limits
  * (timeouts, retries) are still read from the environment and apply to every
  * instance.
+ *
+ * What no policy can turn on: a request outside the client's fixed list of
+ * writes (src/xero/client.ts, ALLOWED_WRITES), a write body with bank details
+ * or a status that voids (writeBodyRefusal). There is no DELETE request, no
+ * change of the chart of accounts, tax rates, users or settings, and no tool
+ * that names a receiver of money or mail.
  */
 
 export type { AuditSink, InstancePolicy } from './xero/policy.js';
-export { ACT_AS_REFUSALS, ACT_AS_TEXTS } from './act-as.js';
-
-/** The person a call is made for (CallContext.actAs; see src/act-as.ts). */
-export type GatewayActAs = ActAs;
-/** Why a call was not made as the person: `invalid` actAs, `no_user` in the system, or the key is `not_permitted` to. */
-export type GatewayActAsRefusal = ActAsRefusal;
+export type {
+  XeroChangeAction,
+  XeroChangeRecord,
+  XeroChangeSpec,
+  XeroLogField,
+  XeroLogFieldType,
+} from './tools/xero.js';
 
 export type GatewayRiskLevel = 'read' | 'write' | 'destructive';
 export type GatewayJsonValue = string | number | boolean | null | GatewayJsonValue[] | { [key: string]: GatewayJsonValue };
@@ -64,12 +78,6 @@ export interface GatewayToolDefinition {
   riskLevel: GatewayRiskLevel;
   enabledByDefault: boolean;
   inputSchema: GatewayJsonObject;
-  /**
-   * The fixed form of the tool's answer (MCP outputSchema), as JSON Schema with an object root, when the tool has one.
-   * A successful call then returns its data as `structuredContent` in this form, so a host can list the form and check
-   * each answer against it. Absent for a tool that passes the vendor's data on as it is.
-   */
-  outputSchema?: GatewayJsonObject;
 }
 
 /**
@@ -85,11 +93,6 @@ export interface GatewayToolResult {
   isError?: boolean;
   /** On an error result from the upstream API only: its HTTP status and request id (see GatewayFailure). */
   failure?: GatewayFailure;
-  /**
-   * On an error result only: the call was not made, because it could not be made as the person in `actAs`. The host
-   * tells the person in its own words; the text is fixed and never holds the email.
-   */
-  actAsRefused?: GatewayActAsRefusal;
 }
 
 export type GatewayCallContext = CallContext;
@@ -114,8 +117,6 @@ export interface GatewayToolCatalogEntry {
   readonly riskLevel: GatewayRiskLevel;
   readonly enabledByDefault: boolean;
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
-  /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
-  readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -124,13 +125,35 @@ export interface GatewayToolCatalogEntry {
    * (`broad`), false unless a tool declares it.
    */
   readonly broad: boolean;
+  /**
+   * True for a tool a person should confirm outside the chat before it runs.
+   * False for every tool here: none moves money.
+   */
+  readonly requiresConfirmation: boolean;
+  /**
+   * Write tools only: what the change does, for a host that logs a change
+   * before it is sent. `logFields` are the input fields that identify it,
+   * each with the one type its value must have (Xero GUIDs, dates,
+   * counts, flags, currency codes and the names of changed fields in clear;
+   * never names, amounts or free text).
+   * `resolveXeroChange` returns their values.
+   */
+  readonly change?: XeroChangeSpec;
 }
 
-export interface XeroGatewayOptions extends Omit<XeroClientOptions, 'apiKey' | 'baseUrl' | 'credentialEnv'> {
-  /** API key of this instance. Required; never read from the environment. */
-  apiKey: string;
-  /** API base URL of this instance. Required; never read from the environment. */
-  baseUrl: string;
+export interface XeroGatewayOptions
+  extends Omit<XeroClientOptions, 'tenantId' | 'clientId' | 'clientSecret' | 'refreshToken' | 'credentialEnv'> {
+  /** The organization's tenant id in Xero (a GUID, from https://api.xero.com/connections). Required; never read from the environment. */
+  tenantId: string;
+  /** The app's client id. Required. */
+  clientId: string;
+  /** The app's client secret. Required; a secret. */
+  clientSecret: string;
+  /**
+   * The refresh token the connection gave. Required; a secret. Xero replaces
+   * it at every renewal: save the new one from `onRefreshToken`.
+   */
+  refreshToken: string;
   /**
    * Instance policy from the host. When given, the instance reads no policy
    * or audit variables from the environment (see InstancePolicy). A host
@@ -140,14 +163,14 @@ export interface XeroGatewayOptions extends Omit<XeroClientOptions, 'apiKey' | '
 }
 
 /**
- * JSON Schema for a gateway tool's input or answer, derived from the tool's zod schema.
+ * JSON Schema for a gateway tool, derived from the tool's zod schema.
  * `format` is dropped: validators such as Ajv reject unknown formats in
  * strict mode unless format plugins are installed, and zod already checks
  * these values when the call runs.
  */
-function toGatewayJsonSchema(schemaOf: z.ZodObject, io: 'input' | 'output' = 'input'): GatewayJsonObject {
-  const { $schema: _ignored, ...schema } = z.toJSONSchema(schemaOf, {
-    io,
+function toGatewayJsonSchema(tool: ToolDefinition): GatewayJsonObject {
+  const { $schema: _ignored, ...schema } = z.toJSONSchema(tool.inputSchema, {
+    io: 'input',
     override: ctx => {
       delete (ctx.jsonSchema as Record<string, unknown>).format;
     },
@@ -166,8 +189,7 @@ function toGatewayDefinition(tool: ToolDefinition): GatewayToolDefinition {
     description: tool.description,
     riskLevel: tool.annotations.readOnlyHint ? 'read' : tool.annotations.destructiveHint ? 'destructive' : 'write',
     enabledByDefault: tool.annotations.readOnlyHint,
-    inputSchema: toGatewayJsonSchema(tool.inputSchema),
-    ...(tool.outputSchema ? { outputSchema: toGatewayJsonSchema(tool.outputSchema, 'output') } : {}),
+    inputSchema: toGatewayJsonSchema(tool),
   };
 }
 
@@ -195,10 +217,100 @@ export const xeroToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreeze(
     ...toGatewayDefinition(tool),
     upstream: tool.upstream.map(operation => ({ ...operation })),
     broad: tool.broad === true,
+    requiresConfirmation: tool.requiresConfirmation === true,
+    ...(tool.change
+      ? { change: { ...tool.change, logFields: tool.change.logFields.map(field => ({ ...field })) } }
+      : {}),
   })),
 );
 
-function requiredCredential(options: XeroGatewayOptions, name: 'apiKey' | 'baseUrl'): string {
+/** What a write tool call will change, resolved from its input before anything is sent. */
+export interface XeroChange {
+  readonly tool: string;
+  readonly action: XeroChangeAction;
+  readonly record: XeroChangeRecord;
+  readonly movesMoney: false;
+  readonly requiresConfirmation: boolean;
+  /**
+   * The values of the tool's `logFields` that are present and have their
+   * field's type. A value of the wrong type is left out, so a name or a free
+   * text can never reach the values.
+   */
+  readonly values: Readonly<Record<string, string | number | boolean>>;
+}
+
+export type XeroChangeResolution =
+  | { readonly ok: true; readonly change: XeroChange }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Resolves what a write tool call will change, for a host that logs the
+ * change before the call runs: the action, the record kind and the values of
+ * the tool's `logFields`: Xero ids, dates and times in clear, never a
+ * name or a comment. A field of type `pseudonym` would come back only as
+ * HMAC-SHA-256 with `options.pseudonymKey` (else SHA-256). Refuses
+ * read tools, unknown tools and invalid input, as callTool does.
+ */
+export function resolveXeroChange(
+  toolName: string,
+  input: GatewayJsonObject = {},
+  options: { pseudonymKey?: string | Uint8Array; redactor?: SecretRedactor } = {},
+): XeroChangeResolution {
+  const name = typeof toolName === 'string' ? toolName.trim() : '';
+  const tool = name ? findTool(`${TOOL_PREFIX}${stripPrefix(name)}`) : undefined;
+  if (!tool) return { ok: false, reason: 'Unsupported Xero gateway tool.' };
+  if (!tool.change) return { ok: false, reason: `${stripPrefix(tool.name)} is not a write tool.` };
+  const valid = validateCall(tool, input);
+  if (!valid.ok) return { ok: false, reason: `Invalid input for ${stripPrefix(tool.name)}.` };
+  const data = valid.data;
+  const values: Record<string, string | number | boolean> = {};
+  // The names of the fields a change sets, without the ids that name the record (they are logged on their own).
+  const recordIds = new Set(tool.change.logFields.filter(field => field.type === 'guid').map(field => field.name));
+  const changed = Object.fromEntries(Object.entries(data).filter(([key]) => !recordIds.has(key)));
+  for (const field of tool.change.logFields) {
+    const value = logFieldValue(field.type, field.type === 'fields' ? changed : data[field.name], options.pseudonymKey);
+    if (value === undefined) continue;
+    // A secret put in a field by mistake never reaches the host's log: with an instance's redactor, a value that
+    // holds a piece of its token is left out.
+    if (options.redactor && leaksSecret(String(value), options.redactor)) continue;
+    values[field.name] = value;
+  }
+  return {
+    ok: true,
+    change: Object.freeze({
+      tool: stripPrefix(tool.name),
+      action: tool.change.action,
+      record: tool.change.record,
+      movesMoney: false as const,
+      requiresConfirmation: tool.requiresConfirmation === true,
+      values: Object.freeze(values),
+    }),
+  };
+}
+
+function requiredTenant(options: XeroGatewayOptions): string {
+  const value: unknown = (options as Partial<XeroGatewayOptions> | undefined)?.tenantId;
+  // The tenant id goes into every API request: a GUID only.
+  if (typeof value !== 'string' || !isTenantId(value.trim())) {
+    throw new ConfigError(
+      'createXeroGateway requires options.tenantId (a GUID). Embedded instances do not read credentials from the environment.',
+    );
+  }
+  return value.trim().toLowerCase();
+}
+
+function requiredClientId(options: XeroGatewayOptions): string {
+  const value: unknown = (options as Partial<XeroGatewayOptions> | undefined)?.clientId;
+  // The client id is not a secret, but it is sent in Basic credentials: printable ASCII, no colon.
+  if (typeof value !== 'string' || !/^[!-9;-~]{1,200}$/.test(value.trim())) {
+    throw new ConfigError('createXeroGateway requires options.clientId. Embedded instances do not read credentials from the environment.');
+  }
+  return value.trim();
+}
+
+type SecretName = 'clientSecret' | 'refreshToken';
+
+function admittedSecret(options: XeroGatewayOptions, name: SecretName): string {
   const value: unknown = (options as Partial<XeroGatewayOptions> | undefined)?.[name];
   if (typeof value !== 'string' || value.trim() === '') {
     throw new ConfigError(
@@ -207,58 +319,117 @@ function requiredCredential(options: XeroGatewayOptions, name: 'apiKey' | 'baseU
   }
   // Key admission (src/key-admission.ts): printable ASCII of 16 characters or more, sharing no piece with any text of
   // ours. Checked before anything is built from the key; the refusal is a fixed text that holds no piece of it.
-  if (name === 'apiKey' && !admitsKey(value.trim())) {
+  if (!admitsKey(value.trim())) {
     throw new ConfigError(keyRefusedText(value.trim()));
   }
   return value.trim();
 }
 
+/** The given form of each secret option, admitted or not, so every error can be masked against it. */
+function givenSecrets(options: XeroGatewayOptions): string[] {
+  const forms: string[] = [];
+  for (const name of ['clientSecret', 'refreshToken'] as const) {
+    const value: unknown = (options as Partial<XeroGatewayOptions> | undefined)?.[name];
+    if (typeof value === 'string' && value !== '') forms.push(value, value.trim());
+  }
+  return forms;
+}
+
+/** The credentials of one instance, admitted. */
+export interface XeroCredentials {
+  tenantId: string;
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+}
+
 /**
- * Create one gateway instance. `apiKey` and `baseUrl` are required and
- * are the only credentials the instance uses; a missing value fails here.
+ * Create one gateway instance for one Xero organization. `tenantId`,
+ * `clientId`, `clientSecret` and `refreshToken` are required and are the only
+ * credentials the instance uses; a missing value fails here.
  */
 export function createXeroGateway(options: XeroGatewayOptions) {
-  let apiKey: string | undefined;
-  let guard: SecretRedactor | undefined;
-  // What the host gave, admitted or not: every error is masked against it.
-  const given: unknown = (options as Partial<XeroGatewayOptions> | undefined)?.apiKey;
-  const secrets = typeof given === 'string' ? [given, given.trim()] : [];
+  let firstSecret: string | undefined;
+  // The host's pseudonym key, in every form it could be written, read before anything else can fail.
+  const pseudonymForms = keyForms((options as Partial<XeroGatewayOptions> | undefined)?.policy?.pseudonymKey);
+  const guard = new SecretRedactor();
+  // What the host gave, admitted or not: every error is masked against it, the pseudonym key included.
+  const secrets = [...givenSecrets(options), ...pseudonymForms];
+  const refusal = () => keyRefusedText(firstSecret ?? '');
   try {
-    // Admission first, before a redactor is built from the key.
-    apiKey = requiredCredential(options, 'apiKey');
-    guard = new SecretRedactor().addSecret(apiKey);
-    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of the key.
+    // Every secret is known to the guard before any validation that can throw, and inside the try: whatever
+    // happens while registering it leaves as the sealed error below.
+    for (const form of secrets) guard.addSecret(form);
+    // The pseudonym key is admitted like the secrets: as text, printable and sharing no piece with any text
+    // of ours, so no fixed text (a fallback, an error, the tool list) can carry a piece of it; as bytes, every
+    // form of it that is printable text (the bytes read as text, hex, base64) the same way.
+    const pseudonymKey: unknown = (options as Partial<XeroGatewayOptions> | undefined)?.policy?.pseudonymKey;
+    const refused =
+      typeof pseudonymKey === 'string'
+        ? !admitsKey(pseudonymKey)
+        : pseudonymForms.some(form => /^[ -~]+$/.test(form) && !admitsKey(form));
+    if (refused) throw new ConfigError(PSEUDONYM_KEY_REFUSED);
+    // Admission of the secrets, before a redactor is built from them.
+    const clientSecret = admittedSecret(options, 'clientSecret');
+    firstSecret = clientSecret;
+    guard.addSecret(clientSecret);
+    const refreshToken = admittedSecret(options, 'refreshToken');
+    guard.addSecret(refreshToken);
+    if (refreshToken === clientSecret) throw new ConfigError(refusal());
+    const credentials: XeroCredentials = {
+      tenantId: requiredTenant(options),
+      clientId: requiredClientId(options),
+      clientSecret,
+      refreshToken,
+    };
+    // The Basic credentials made from the client id and secret are a secret too.
+    guard.addSecret(basicCredentials(credentials.clientId, clientSecret));
+    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of a key.
     if (leaksSecret(fixedOutputs(), guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+      throw new ConfigError(refusal());
     }
-    const gateway = buildGateway(options, apiKey);
+    const gateway = buildGateway(options, credentials);
     // The tool list leaves the gateway as it is: a key that shares a piece with it is refused.
     if (leaksSecret(gateway.tools, guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
+      throw new ConfigError(refusal());
     }
     return gateway;
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error);
-    let message = raw;
-    if (guard && apiKey !== undefined) {
-      // Redacted, then checked whole as the very last step: a message that still holds a piece of the key becomes
-      // the fixed refusal.
-      message = guard.redact(raw);
-      if (leaksSecret(message, guard)) message = keyRefusedText(apiKey);
-    }
+    // Redacted, then checked whole as the very last step: a message that still holds a piece of a key becomes the
+    // fixed refusal.
+    let message = guard.redact(raw);
+    if (leaksSecret(message, guard)) message = refusal();
     // A fresh error in final form (src/key-admission.ts, sealedError): no cause, a stack without frames, and name,
-    // message and stack masked against the key. Then the sink check on the finished object.
+    // message and stack masked against every key. Then the sink check on the finished object.
     const final = sealedError(error instanceof ConfigError ? new ConfigError(message) : new Error(message), ...secrets);
-    if (guard && apiKey !== undefined && leaksSecret(final, guard)) {
-      throw sealedError(new ConfigError(keyRefusedText(apiKey)), ...secrets);
+    if (leaksSecret(final, guard)) {
+      throw sealedError(new ConfigError(refusal()), ...secrets);
     }
     throw final;
   }
 }
 
-function buildGateway(options: XeroGatewayOptions, apiKey: string) {
-  const baseUrl = requiredCredential(options, 'baseUrl');
-  const { policy: hostPolicy, ...clientOptions } = options;
+const PSEUDONYM_KEY_REFUSED =
+  'policy.pseudonymKey was refused: use at least 32 random printable characters (for example 32 random bytes as hex) or at least 32 random bytes.';
+
+/** A key given as text or bytes, in every form it could be written: as given, or as the bytes read or encoded. */
+function keyForms(key: unknown): string[] {
+  if (typeof key === 'string') return key === '' ? [] : [...new Set([key, key.trim()])];
+  if (key instanceof Uint8Array) {
+    const bytes = Buffer.from(key);
+    return [...new Set(['utf8', 'latin1', 'hex', 'base64', 'base64url'].map(form => bytes.toString(form as BufferEncoding)))];
+  }
+  return [];
+}
+
+/** Register a key given as text or bytes, in every form it could be written. */
+function addKeyMaterial(redactor: SecretRedactor, key: string | Uint8Array): void {
+  for (const form of keyForms(key)) redactor.addSecret(form);
+}
+
+function buildGateway(options: XeroGatewayOptions, credentials: XeroCredentials) {
+  const { policy: hostPolicy, tenantId: _t, clientId: _c, clientSecret: _s, refreshToken: _r, ...clientOptions } = options;
   const policy =
     hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, XERO_TOOLS.map(tool => tool.name));
   if (policy === undefined) {
@@ -268,36 +439,34 @@ function buildGateway(options: XeroGatewayOptions, apiKey: string) {
   }
   const client = new XeroClient({
     ...clientOptions,
-    apiKey,
-    baseUrl,
+    ...credentials,
     credentialEnv: {},
     // Under a host's policy nothing is read from the environment, this switch included.
     ...(policy ? { allowCustomBaseUrl: clientOptions.allowCustomBaseUrl ?? false } : {}),
   });
   const redactor: SecretRedactor = client.redactor;
+  // The host's pseudonym key is a secret like the refresh token: kept out of results, logs and errors.
+  if (policy?.pseudonymKey !== undefined) addKeyMaterial(redactor, policy.pseudonymKey);
   // Every call in a scope of its own, with or without a host policy: a call made from inside another
   // instance's call (its audit sink or its fetch) never runs under that instance's policy, sink or redactor.
-  const underPolicy = <T>(work: () => T, actAs?: Readonly<ActAs>): T =>
-    runInCallScope({ ...(policy ? { policy } : {}), redactor, ...(actAs ? { actAs } : {}) }, work);
+  const underPolicy = <T>(work: () => T): T => runInCallScope(policy ? { policy, redactor } : { redactor }, work);
 
   return {
+    /**
+     * resolveXeroChange bound to this instance: a value that holds a piece of
+     * this instance's token is left out of the values.
+     */
+    resolveChange(toolName: string, input: GatewayJsonObject = {}, resolveOptions: { pseudonymKey?: string | Uint8Array } = {}) {
+      return resolveXeroChange(toolName, input, { ...resolveOptions, redactor });
+    },
     /** Tools enabled on this instance (the policy's or XERO_DISABLED_TOOLS' disabled tools are left out). */
     tools: underPolicy(() => xeroGatewayTools.filter(tool => !isToolDisabled(tool.name))),
     callTool(toolName: string, input: GatewayJsonObject = {}, context?: GatewayCallContext): Promise<GatewayToolResult> {
       // The whole result, text and data (keys included, numbers by their string form), with this instance's secrets
       // redacted: upstream data can echo the key, and so can an error. Redacted first, as data and depth-limited, and
       // only then copied as JSON, so no key is serialised and no deep value can exhaust the stack.
-      // The person to act as, checked before anything else: a malformed one refuses the call, so it never runs as the
-      // key's own user by mistake. The refusal goes through the same redaction and sink check as every other result.
-      let actAs: Readonly<ActAs> | undefined;
-      let invalid = false;
-      try {
-        actAs = normaliseActAs(context?.actAs);
-      } catch {
-        invalid = true;
-      }
       return underPolicy(() =>
-        (invalid ? Promise.resolve(actAsRefused('invalid')) : runCall(toolName, input, context)).then(
+        runCall(toolName, input, context).then(
           // A second pass covers what the first one inserted (the depth placeholder). Then the sink check, as the very
           // last step: a result that holds a piece of the key anywhere, outer fields included, is withheld whole.
           result => {
@@ -310,7 +479,7 @@ function buildGateway(options: XeroGatewayOptions, apiKey: string) {
             return leaksSecret(final, redactor) ? withheldResult() : final;
           },
         ),
-      actAs);
+      );
     },
   };
 
@@ -324,15 +493,14 @@ function buildGateway(options: XeroGatewayOptions, apiKey: string) {
       const tool = name ? findTool(`${TOOL_PREFIX}${stripPrefix(name)}`) : undefined;
       if (!tool) {
         // Redacted before it is cut short: a cut key would no longer match the redactor.
-        const reason = `Unsupported Xero gateway tool: ${redactor.redact(String(toolName)).slice(0, 100)}`;
-        await auditRejectedCall(String(toolName), input, reason, context);
-        return errorResult(redactor.redact(reason));
+        await auditRejectedCall(String(toolName), input, 'unknown_tool', context);
+        return errorResult('Unsupported Xero gateway tool.');
       }
 
       const parsed = tool.inputSchema.safeParse(input ?? {});
       if (!parsed.success) {
         const reason = `Invalid input for ${name}: ${z.prettifyError(parsed.error)}`;
-        await auditRejectedCall(tool.name, input, 'invalid input', context);
+        await auditRejectedCall(tool.name, input, 'invalid_input', context);
         return errorResult(redactor.redact(reason));
       }
 
@@ -340,15 +508,9 @@ function buildGateway(options: XeroGatewayOptions, apiKey: string) {
       const text = tool.returnsUpstreamContent ? `${tool.summary} ${UNTRUSTED_CONTENT_NOTE}` : tool.summary;
       return jsonResult(text, data);
     } catch (error) {
-      if (error instanceof ActAsRefusedError) return actAsRefused(error.refusal);
       return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
     }
   }
-}
-
-/** A call not made as the person: our fixed text and the refusal, nothing else. */
-function actAsRefused(refusal: ActAsRefusal): GatewayToolResult {
-  return { ...errorResult(new ActAsRefusedError(refusal).message), actAsRefused: refusal };
 }
 
 /** One gateway instance, as returned by createXeroGateway. */
@@ -390,10 +552,7 @@ function errorResult(text: string, failure?: GatewayFailure): GatewayToolResult 
  * still in the form of one (redaction can have changed it). Anything else is dropped, never passed on.
  */
 function withFailureInForm(result: GatewayToolResult): GatewayToolResult {
-  const { failure, actAsRefused: refusal, ...withoutRefusal } = result;
-  // The refusal stays only on an error result, and only as one of ours.
-  const kept = result.isError ? actAsRefusalInForm(refusal) : undefined;
-  const rest: GatewayToolResult = kept ? { ...withoutRefusal, actAsRefused: kept } : withoutRefusal;
+  const { failure, ...rest } = result;
   if (!result.isError || failure === undefined || failure === null || typeof failure !== 'object') return rest;
   const status = failure.httpStatus;
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return rest;

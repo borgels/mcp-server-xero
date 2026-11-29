@@ -136,14 +136,61 @@ function errorFields(summary: ReturnType<typeof auditErrorSummary>) {
   return { httpStatus: summary.httpStatus, error: summary.message };
 }
 
-/** Identifier fields logged in clear text: they are opaque ids, not secrets. Extend per tool. */
-const ID_FIELDS = ['itemId'] as const;
+/**
+ * Fields logged in clear text: Xero GUIDs, dates, types, statuses, codes, flags and paging. Input is validated
+ * before it is audited. Account codes and tax types are codes from the organization's own lists.
+ */
+const ID_FIELDS = [
+  'contactId',
+  'invoiceId',
+  'creditNoteId',
+  'paymentId',
+  'bankTransactionId',
+  'bankAccountId',
+  'itemId',
+  'quoteId',
+  'purchaseOrderId',
+  'manualJournalId',
+  'recordId',
+  'recordType',
+  'accountId',
+  'accountCode',
+  'brandingThemeId',
+  'type',
+  'kind',
+  'status',
+  'statuses',
+  'paymentType',
+  'accountClass',
+  'bankAccountsOnly',
+  'includeArchived',
+  'includeOnline',
+  'contentType',
+  'lineAmountTypes',
+  'currencyCode',
+  'defaultCurrency',
+  'timeframe',
+  'periods',
+  'from',
+  'to',
+  'dueFrom',
+  'dueTo',
+  'date',
+  'dueDate',
+  'expiryDate',
+  'deliveryDate',
+  'page',
+  'pageSize',
+] as const;
 
-/** Free-text fields are hashed so user-written text does not land in the log. */
-const FREE_TEXT_FIELDS = ['name', 'query'] as const;
+/**
+ * No free text is logged, not even hashed: a search is a name or an e-mail
+ * address, a description or a comment is written by a person.
+ */
+const FREE_TEXT_FIELDS = [] as const;
 
-/** Write payload objects: only their field names are logged. */
-const PAYLOAD_FIELDS = ['body', 'patch'] as const;
+/** Lists logged as a count only: the lines of a draft invoice. */
+const LIST_FIELDS = ['lines'] as const;
 
 /** Build the audit `target` for a tool input. Values not listed above are not logged. */
 export function auditTarget(input: unknown): Record<string, unknown> | undefined {
@@ -166,10 +213,9 @@ export function auditTarget(input: unknown): Record<string, unknown> | undefined
     }
   }
 
-  for (const field of PAYLOAD_FIELDS) {
-    const payload = value[field];
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-      target[`${field}Fields`] = Object.keys(payload).sort();
+  for (const field of LIST_FIELDS) {
+    if (Array.isArray(value[field])) {
+      target[`${field}Count`] = (value[field] as unknown[]).length;
     }
   }
 
