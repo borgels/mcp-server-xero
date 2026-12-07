@@ -21,11 +21,11 @@ import {
 } from './helpers.js';
 
 /** Vendor-like refresh tokens that our own texts share nothing with. The third has a quote, a backslash and a slash. */
-const KEY = 'Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU';
-const OTHER_KEY = 'Hd3Lc8yRn4TbWm9Kv2Xp7qZUeQ1sGf6J';
+const KEY = 'Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU'; // gitleaks:allow
+const OTHER_KEY = 'Hd3Lc8yRn4TbWm9Kv2Xp7qZUeQ1sGf6J'; // gitleaks:allow
 const ODD_KEY = 'Zq7"pX2\\vK9/mWb4+TnR8=yLc3';
-const PSEUDONYM_KEY = 'Pk4mR9vXw2Lq7ZtN3bHc8YsJ5gFd1KeA';
-const OTHER_PSEUDONYM_KEY = 'Wn5bT8cQx3Mv9RyL2kHd7JsF4gZp6EaU';
+const PSEUDONYM_KEY = 'Pk4mR9vXw2Lq7ZtN3bHc8YsJ5gFd1KeA'; // gitleaks:allow
+const OTHER_PSEUDONYM_KEY = 'Wn5bT8cQx3Mv9RyL2kHd7JsF4gZp6EaU'; // gitleaks:allow
 const MARKER = '‹redacted›';
 const ITEM_ID = g(31);
 
@@ -174,7 +174,7 @@ describe('the whole secret', () => {
 
 // A refresh token that holds what looks like the start of an id: an id in the input can share a piece with it, or
 // hold it whole.
-const ID_KEY = 'c3d4e5f6-a7b8-4c9d';
+const ID_KEY = 'c3d4e5f6-a7b8-4c9d'; // gitleaks:allow
 const ID_SHARING_A_PIECE = 'c3d4e5f6-0000-4000-8000-000000000041';
 
 describe('the values for the host log (resolveChange)', () => {
