@@ -217,12 +217,13 @@ describe('per-instance redaction', () => {
     const tool = XERO_TOOLS.find(t => t.name === 'xero_get_item')!;
     const original = tool.handler;
     tool.handler = async () => {
-      throw new Error('failed with test-api-key');
+      throw new Error('failed with test-api-key-0001');
     };
     try {
       const { mcpClient } = await connect();
       const result = await mcpClient.callTool({ name: 'xero_get_item', arguments: { itemId: g(12) } });
-      expect(texts(result).join(' ')).not.toContain('test-api-key');
+      // The server client's refresh token, whole.
+      expect(texts(result).join(' ')).not.toContain('test-api-key-0001');
     } finally {
       tool.handler = original;
     }
