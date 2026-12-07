@@ -330,7 +330,8 @@ export class XeroClient implements UpstreamClient {
     this.refreshToken = options.refreshToken ?? readEnvString('XERO_REFRESH_TOKEN', credentialEnv);
     this.onRefreshToken = options.onRefreshToken;
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.clientSecret).addSecret(this.refreshToken);
-    if (this.clientId && this.clientSecret) this.redactor.addSecret(basicCredentials(this.clientId, this.clientSecret));
+    // The Basic credentials begin with what the client id gives, so they are only ever matched whole (addDerived).
+    if (this.clientId && this.clientSecret) this.redactor.addDerived(basicCredentials(this.clientId, this.clientSecret));
     const allowCustom = options.allowCustomBaseUrl ?? readEnvBoolean('XERO_ALLOW_CUSTOM_BASE_URL', false);
     this.baseUrl = trimTrailingSlash(options.baseUrl ?? readEnvString('XERO_BASE_URL', credentialEnv) ?? DEFAULT_BASE_URL);
     assertSafeUrl(this.baseUrl, API_HOST, 'XERO_BASE_URL', allowCustom);
