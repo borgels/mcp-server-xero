@@ -1,6 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
-import { XeroHttpError, XeroTokenError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import {
+  XeroHttpError,
+  XeroTokenError,
+  describeUrl,
+  limitsRemainingFrom,
+  MAX_ERROR_BODY_BYTES,
+  parseRetryAfterMs,
+  requestIdFrom,
+  SecretRedactor,
+  UpstreamRedirectError,
+  xeroErrorReasons,
+} from '../errors.js';
 import { USER_AGENT } from '../version.js';
 import { isTenantId } from './values.js';
 
@@ -559,14 +570,17 @@ export class XeroClient implements UpstreamClient {
           return { unauthorised: true as const };
         }
         if (!response.ok) {
-          // The body is Xero's text: it is never read into an error, a result or an audit record.
-          await discardBody(response);
+          // Only Xero's documented reasons are read from the body, as data beside our own message: cleaned, redacted
+          // and cut short (xeroErrorReasons). Nothing of the body goes into the message or an audit record.
+          const xeroMessages = await readErrorReasons(response, this.redactor);
           throw new XeroHttpError({
             status: response.status,
             url: describeUrl(url),
             retryAfter: response.headers.get('retry-after') ?? undefined,
             requestId: requestIdFrom(response.headers),
             rateLimitProblem: response.headers.get('x-rate-limit-problem'),
+            xeroMessages,
+            limitsRemaining: limitsRemainingFrom(response.headers),
           });
         }
         return { body: (await readResponseBody(response, this.maxResponseBytes)) as T };
@@ -798,6 +812,21 @@ async function readUpTo(response: Response, limit: number): Promise<{ bytes: Uin
     offset += chunk.byteLength;
   }
   return { bytes, exceeded };
+}
+
+/**
+ * Xero's reasons from the body of a refused request (at most MAX_ERROR_BODY_BYTES, JSON only), or none when the body
+ * cannot be read or is not JSON. A failure while reading never replaces the HTTP error.
+ */
+async function readErrorReasons(response: Response, redactor: SecretRedactor): Promise<string[]> {
+  try {
+    const { bytes, exceeded } = await readUpTo(response, MAX_ERROR_BODY_BYTES);
+    if (exceeded) return [];
+    return xeroErrorReasons(JSON.parse(new TextDecoder('utf-8', { fatal: false }).decode(bytes)) as unknown, redactor);
+  } catch {
+    await discardBody(response);
+    return [];
+  }
 }
 
 async function discardBody(response: Response): Promise<void> {

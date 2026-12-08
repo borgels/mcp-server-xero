@@ -5,6 +5,13 @@
 - The package is not on npm: README and server.json no longer offer `npx`; install from the tarball on the GitHub
   release. `release.yml` attaches the tarball to a release for the tag and skips npm and the MCP Registry until the
   repository variable `NPM_PUBLISH` is `true`.
+- A request Xero refuses gives the caller a fixed form instead of only a generic failure: `status`, a short fixed
+  `category` (`validation`, `access_refused`, `forbidden`, `not_found`, `conflict`, `too_large`, `rate_limited`,
+  `unavailable`, `upstream_error`, `failed`), `retryAfterSeconds`, the rate limit reached, the calls left from Xero's
+  limit headers, the request id, and `xeroMessages`: Xero's own reasons (`Message`, a problem's `detail`, every
+  `ValidationErrors[].Message` under `Elements`) as data, each on one line, with the instance's secrets redacted, at
+  most 300 characters and 10 messages. On the gateway it is the error result's `structuredContent`; in both the
+  gateway and the MCP server it follows our own message in the text. The audit log still keeps only the status.
 
 ## 0.2.1
 

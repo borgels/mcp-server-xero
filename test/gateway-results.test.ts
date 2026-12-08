@@ -166,11 +166,13 @@ describe('the data in the text block', () => {
     expect(result.content[0]!.text.endsWith(JSON.stringify(result.structuredContent))).toBe(true);
   });
 
-  it('leaves error results with their text only', async () => {
+  it('gives an error result its fixed form, and no data block after a blank line', async () => {
     const gw = testGateway({ accessToken: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
     const result = await gw.callTool('get_item', { itemId: g(2) });
     expect(result.isError).toBe(true);
-    expect(result.structuredContent).toBeUndefined();
+    // The body has none of Xero's documented reason fields, so no message of Xero's is given on.
+    expect(result.structuredContent).toEqual({ error: { status: 400, category: 'validation', xeroMessages: [] } });
     expect(result.content[0]!.text).not.toContain('\n\n{');
+    expect(result.content[0]!.text).not.toContain('Rejected');
   });
 });
