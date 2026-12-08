@@ -1,4 +1,4 @@
-// What goes back to the caller is matched against whole secrets only (README, "Threat model"). Xero's data is passed
+// What goes back to the caller is matched against whole secrets only (docs/security.md, "Threat model"). Xero's data is passed
 // on as it came: a text that only shares some characters with a secret is ordinary data, so nothing in it is replaced
 // and nothing is withheld, and the answer is the same whatever the secrets of the instance. The whole secret, in each
 // of its forms, is still removed, and audit records still have every piece of it redacted. The secrets of an instance:
