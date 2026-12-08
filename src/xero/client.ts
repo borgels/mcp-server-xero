@@ -291,7 +291,7 @@ type RequestBody = { json: unknown } | { bytes: Uint8Array; contentType: string 
  * token (see XeroClientOptions) and is sent as a Bearer token, with the
  * organization's tenant id in `xero-tenant-id`. The access token is kept in
  * memory, renewed a minute before it expires, and renewed once when the API
- * answers 401.
+ * answers 401 to a read; a write that gets 401 is not sent again.
  *
  * Redirects are never followed, so no token can be forwarded to another
  * origin. GETs are retried with backoff on throttling, gateway errors and
@@ -538,7 +538,9 @@ export class XeroClient implements UpstreamClient {
     if (!isConnections && !this.tenantId) throw new Error('Missing or invalid XERO_TENANT_ID. Set it in the MCP server environment.');
     // One key per logical write, kept across a retry on 429 and a renewed token, so Xero never does it twice.
     const idempotencyKey = method === 'GET' ? undefined : this.newIdempotencyKey();
-    // A 401 means the access token was not accepted and nothing was done: renew it once and send again.
+    // A 401 on a read: the access token was not accepted, so renew it once and send again. A write is never sent
+    // again after a 401, also not with its Idempotency-Key: the token is dropped, so the next call renews it, and the
+    // error says nothing was confirmed.
     for (let attempt = 1; ; attempt += 1) {
       const token = await this.accessToken();
       const headers: Record<string, string> = {
@@ -565,10 +567,11 @@ export class XeroClient implements UpstreamClient {
             requestId: requestIdFrom(response.headers),
           });
         }
-        if (response.status === 401 && attempt === 1) {
+        if (response.status === 401 && attempt === 1 && method === 'GET') {
           await discardBody(response);
           return { unauthorised: true as const };
         }
+        if (response.status === 401 && method !== 'GET') this.dropAccessToken(token);
         if (!response.ok) {
           // Only Xero's documented reasons are read from the body, as data beside our own message: cleaned, redacted
           // and cut short (xeroErrorReasons). Nothing of the body goes into the message or an audit record.

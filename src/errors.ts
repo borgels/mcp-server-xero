@@ -256,7 +256,7 @@ function applyPatterns(value: string, patterns: readonly RegExp[]): string {
 /** Our own guidance per HTTP status. Nothing of the response body (Xero's problem details) is used. */
 const STATUS_HINTS: Record<number, string> = {
   400: 'Xero refused the input (a field missing, a status that does not allow it, or a value Xero does not accept). Check the ids, codes, dates and amounts. Nothing was changed.',
-  401: "Xero did not accept the app's access, also after a new access token. An administrator connects the organization to the app again.",
+  401: "Xero did not accept the app's access. A read is retried once with a new access token; a change is not sent again, so read the object before retrying it. If it keeps failing, an administrator connects the organization to the app again.",
   403: 'Xero refused access: the organization is no longer connected to the app, or the access does not cover this (scope). Retrying will not help.',
   404: 'The object was not found in this organization. Check the ids.',
   409: 'Xero refused the change because the object was changed in the meantime. Read it again and retry. Nothing was changed.',

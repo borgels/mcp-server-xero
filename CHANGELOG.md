@@ -12,6 +12,9 @@
   `ValidationErrors[].Message` under `Elements`) as data, each on one line, with the instance's secrets redacted, at
   most 300 characters and 10 messages. On the gateway it is the error result's `structuredContent`; in both the
   gateway and the MCP server it follows our own message in the text. The audit log still keeps only the status.
+- A change (PUT or POST) that Xero answers with 401 is not sent again, also not with a new access token and its
+  Idempotency-Key. The refused access token is dropped, so the next request renews it. A read is still renewed once
+  and sent again.
 
 ## 0.2.1
 
