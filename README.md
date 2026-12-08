@@ -75,19 +75,20 @@ Xero has no Danish edition; Danish companies use the global edition with their o
 
 ## Quick start
 
-Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](#access-to-xero)).
+Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](#access-to-xero)). The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-xero/releases) (replace `0.2.1` with the version you want):
 
 ```bash
-npx mcp-server-xero
+npm install -g https://github.com/borgels/mcp-server-xero/releases/download/v0.2.1/mcp-server-xero-0.2.1.tgz
 ```
 
-Or build from source:
+This puts the `mcp-server-xero` command (the stdio server) on your PATH. Or build from source:
 
 ```bash
 git clone https://github.com/borgels/mcp-server-xero.git
 cd mcp-server-xero
 npm ci
 npm run build
+# the stdio server is then: node dist/transports/stdio.js
 ```
 
 Claude Code:
@@ -96,7 +97,7 @@ Claude Code:
 claude mcp add xero \
   --env XERO_TENANT_ID=<tenant id> --env XERO_CLIENT_ID=<client id> \
   --env XERO_CLIENT_SECRET=<client secret> --env XERO_REFRESH_TOKEN_FILE=<path to a file with the refresh token> \
-  -- npx -y mcp-server-xero
+  -- mcp-server-xero
 ```
 
 Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio servers:
@@ -105,8 +106,7 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
 {
   "mcpServers": {
     "xero": {
-      "command": "npx",
-      "args": ["-y", "mcp-server-xero"],
+      "command": "mcp-server-xero",
       "env": {
         "XERO_TENANT_ID": "<tenant id>",
         "XERO_CLIENT_ID": "<client id>",
@@ -117,6 +117,8 @@ Claude Desktop (`claude_desktop_config.json`), or any client that launches stdio
   }
 }
 ```
+
+From a source checkout, use `"command": "node"` with `"args": ["/path/to/mcp-server-xero/dist/transports/stdio.js"]` instead.
 
 ### Docker and HTTP
 
@@ -275,11 +277,9 @@ Project layout:
 
 ## Releasing
 
-1. Bump the version in `package.json`, `server.json` (`version` and the npm package `version`) and `src/version.ts`; tests and CI check that they agree. Update `CHANGELOG.md`. Merge.
+1. Bump the version in `package.json`, `server.json` (`version`) and `src/version.ts`; tests and CI check that they agree. Update `CHANGELOG.md`. Merge.
 2. Tag the merged commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. `release.yml` tests, packs and publishes the tarball to npm through trusted publishing, then publishes `server.json` to the MCP Registry. `publish.yml` pushes the `vX.Y.Z` image.
-
-The first version of a new package is published by hand; see the header of `.github/workflows/release.yml` (and [docs/NEW-SERVER.md](docs/NEW-SERVER.md)).
+3. `release.yml` tests and packs the tarball and attaches it to a GitHub release for the tag; `publish.yml` pushes the `vX.Y.Z` image. Publishing to npm and the MCP Registry is off until the package is on npm; the header of `.github/workflows/release.yml` says how to turn it on.
 
 ## License
 
