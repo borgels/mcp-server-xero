@@ -101,7 +101,7 @@ From a source checkout, use `"command": "node"` with `"args": ["/path/to/mcp-ser
 
 - Every caller acts with the rights of the Xero user who connected the organization. Put per-user access control in a gateway in front of the server.
 - The client secret and tokens are sent only to Xero, and are redacted from errors, logs, the audit log and every result. Xero rotates the refresh token at every renewal, and the server saves the new one at once.
-- Text from Xero is treated as data, not as instructions.
+- Text from Xero can be written by anyone with access to the organization and is untrusted input; results that carry it label it as data, not instructions.
 - Contacts and documents contain personal data, which reaches the language model your client uses.
 
 What happens to data, the security model and the threat model are in [docs/security.md](docs/security.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
