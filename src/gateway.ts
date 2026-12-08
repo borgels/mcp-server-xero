@@ -10,7 +10,18 @@ import {
   type InstancePolicy,
 } from './xero/policy.js';
 import { ConfigError } from './config-env.js';
-import { failureMetadata, formatUnknownError, redactDeep, SecretRedactor, vendorRequestId, type FailureMetadata, type Redactor } from './errors.js';
+import {
+  errorText,
+  failureMetadata,
+  formatUnknownError,
+  redactDeep,
+  SecretRedactor,
+  vendorRequestId,
+  XeroHttpError,
+  xeroErrorDetail,
+  type FailureMetadata,
+  type Redactor,
+} from './errors.js';
 import { fixedOutputs, withheldResult } from './fallbacks.js';
 import { admitsKey, keyRefusedText, leaksSecret, sealedError } from './key-admission.js';
 import {
@@ -515,7 +526,7 @@ function buildGateway(options: XeroGatewayOptions, credentials: XeroCredentials)
       const text = tool.returnsUpstreamContent ? `${tool.summary} ${UNTRUSTED_CONTENT_NOTE}` : tool.summary;
       return jsonResult(text, data);
     } catch (error) {
-      return errorResult(formatUnknownError(error, redactor), failureMetadata(error));
+      return errorResult(errorText(error, redactor), failureMetadata(error), error instanceof XeroHttpError ? { error: xeroErrorDetail(error) } : undefined);
     }
   }
 }
@@ -546,10 +557,15 @@ function withDataInText(result: GatewayToolResult): GatewayToolResult {
   };
 }
 
-function errorResult(text: string, failure?: GatewayFailure): GatewayToolResult {
+/**
+ * An error result. A request Xero refused also carries its fixed form as structuredContent (status, category,
+ * limits, Xero's messages as data); the same JSON is in the text, for clients that read only the text.
+ */
+function errorResult(text: string, failure?: GatewayFailure, detail?: unknown): GatewayToolResult {
   return {
     isError: true,
     content: [{ type: 'text', text }],
+    ...(detail === undefined ? {} : { structuredContent: detail as GatewayJsonValue }),
     ...(failure ? { failure } : {}),
   };
 }

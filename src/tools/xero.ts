@@ -10,7 +10,7 @@ import {
 } from '../xero/annotations.js';
 import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../xero/audit.js';
 import { readOnlyClient, type UpstreamClient } from '../xero/client.js';
-import { formatUnknownError, redactDeep, type SecretRedactor } from '../errors.js';
+import { errorText, formatUnknownError, redactDeep, type SecretRedactor } from '../errors.js';
 import { withheldResult } from '../fallbacks.js';
 import { leaksSecret } from '../key-admission.js';
 import {
@@ -1418,7 +1418,8 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
           result = mcpToolResult(tool, redactDeep(redactDeep(data, client.redactor), client.redactor));
         } catch (error) {
           // Central redaction with this instance's secrets: no error text reaches the client unredacted.
-          result = { isError: true, content: [{ type: 'text' as const, text: formatUnknownError(error, client.redactor) }] };
+          // A request Xero refused gives its fixed form after our message, with Xero's messages as data.
+          result = { isError: true, content: [{ type: 'text' as const, text: errorText(error, client.redactor) }] };
         }
         // The same last check as the gateway: a result that still holds a whole token is withheld whole. A text that
         // only shares some characters with a token is ordinary data and is passed on as it came.
