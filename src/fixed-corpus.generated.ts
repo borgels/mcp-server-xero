@@ -711,7 +711,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "Xero answered the token request with another token type than Bearer. Nothing in the answer was used.",
   "Xero answered the token request without an access token. Nothing in the answer was used.",
   "Xero answered without the expected data. Nothing in the answer was used.",
-  "Xero did not accept the app's access, also after a new access token. An administrator connects the organization to the app again.",
+  "Xero did not accept the app's access. A read is retried once with a new access token; a change is not sent again, so read the object before retrying it. If it keeps failing, an administrator connects the organization to the app again.",
   "Xero is not available for this organization right now (maintenance, or the organization is offline). Retry later.",
   "Xero is not available right now. Retry later.",
   "Xero is throttling requests (60 a minute and 5,000 a day per organization, 5 at a time). Wait and retry later.",

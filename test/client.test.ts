@@ -677,6 +677,28 @@ describe('OAuth with the refresh token', () => {
     expect(always.apiCalls).toHaveLength(2);
   });
 
+  it('never sends a change again after a 401, also not with a new access token; the next call renews', async () => {
+    for (const method of ['put', 'post'] as const) {
+      let unauthorised = 1;
+      const { fetchImpl, tokenCalls, apiCalls } = oauthFetch(
+        [() => tokenAnswer('access-token-first-000000'), () => tokenAnswer('access-token-second-00000')],
+        () => (unauthorised-- > 0 ? jsonResponse({}, 401) : { Invoices: [] }),
+      );
+      const c = client(fetchImpl);
+      const path = method === 'put' ? `${A}/Invoices` : `${A}/Invoices/${'1'.repeat(8)}-1111-1111-1111-${'1'.repeat(12)}`;
+      const error = await c[method](path, { Invoices: [] }).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(XeroHttpError);
+      expect((error as XeroHttpError).status).toBe(401);
+      expect((error as Error).message).toContain('a change is not sent again');
+      expect(apiCalls).toHaveLength(1);
+      expect(tokenCalls).toHaveLength(1);
+      // The refused token is dropped: the next request asks for a new one.
+      await expect(c.get(`${A}/Items`)).resolves.toEqual({ Invoices: [] });
+      expect(tokenCalls).toHaveLength(2);
+      expect(apiCalls.map(call => call.auth)).toEqual(['Bearer access-token-first-000000', 'Bearer access-token-second-00000']);
+    }
+  });
+
   it('reports a refused refresh token with our own text and sends nothing to the API', async () => {
     for (const status of [400, 401]) {
       const { fetchImpl, apiCalls } = oauthFetch([
