@@ -13,8 +13,9 @@ import {
   overdueInvoices,
   timeZoneOf,
   todayIn,
+  XERO_TIME_ZONES,
 } from '../src/xero/overdue.js';
-import { API, g, gateway } from './helpers.js';
+import { API, connect, g, gateway } from './helpers.js';
 
 const TODAY = '2026-12-14';
 
@@ -213,10 +214,21 @@ describe('the organisation time zone', () => {
     expect(timeZoneOf('NEWZEALANDSTANDARDTIME')).toBe('Pacific/Auckland');
     expect(timeZoneOf('SOMEWHERESTANDARDTIME')).toBe('Europe/Copenhagen');
     expect(timeZoneOf(undefined)).toBe('Europe/Copenhagen');
+    expect(timeZoneOf('USMOUNTAINSTANDARDTIME')).toBe('America/Phoenix');
+    expect(timeZoneOf('UTC+12')).toBe('Etc/GMT-12');
+    expect(timeZoneOf('CENTRALSTANDARDTIME(MEXICO)')).toBe('America/Mexico_City');
+    expect(todayIn(timeZoneOf('USMOUNTAINSTANDARDTIME'), new Date('2026-12-14T01:00:00Z'))).toBe('2026-12-13');
     const now = new Date('2026-12-14T12:30:00Z');
     expect(todayIn('Pacific/Auckland', now)).toBe('2026-12-15');
     expect(todayIn('Europe/Copenhagen', now)).toBe('2026-12-14');
   });
+});
+
+it('knows every time zone Xero lists, each a valid IANA name', () => {
+  expect(Object.keys(XERO_TIME_ZONES)).toHaveLength(141);
+  for (const zone of Object.values(XERO_TIME_ZONES)) {
+    expect(() => new Intl.DateTimeFormat('en', { timeZone: zone })).not.toThrow();
+  }
 });
 
 describe('overdue_by_customer on the gateway', () => {
@@ -276,5 +288,38 @@ describe('overdue_by_customer on the gateway', () => {
     const { gw } = gateway();
     expect((await gw.callTool('overdue_by_customer', { limit: 51 })).isError).toBe(true);
     expect((await gw.callTool('overdue_by_customer', { limit: 0 })).isError).toBe(true);
+  });
+});
+
+describe('overdue_by_customer over MCP', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('lists the fixed form and answers with structuredContent', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-14T09:00:00Z'));
+    const { mcpClient } = await connect({
+      [`GET ${API}/Organisation`]: { body: { Organisations: [{ BaseCurrency: 'DKK', Timezone: 'ROMANCESTANDARDTIME' }] } },
+      [`GET ${API}/Invoices`]: {
+        body: {
+          pagination: { page: 1, pageSize: OVERDUE_PAGE_SIZE, pageCount: 1, itemCount: 1 },
+          Invoices: [{ ...invoice(1, 1250.5, null), DueDate: xd('2026-11-30') }],
+        },
+      },
+    });
+    const listed = (await mcpClient.listTools()).tools.find(tool => tool.name === 'xero_overdue_by_customer')!;
+    expect(listed.outputSchema?.type).toBe('object');
+    expect(Object.keys(listed.outputSchema?.properties ?? {}).sort()).toEqual(Object.keys(OVERDUE_OUTPUT_SCHEMA.properties).sort());
+    const result = await mcpClient.callTool({ name: 'xero_overdue_by_customer', arguments: {} });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      currency: 'DKK',
+      asOf: '2026-12-14',
+      totals: { overdueRemainder: 1250.5, invoiceCount: 1, customerCount: 1 },
+      customers: [{ customerId: g(1), name: 'Kunde 1', overdueRemainder: 1250.5, oldestDueDate: '2026-11-30', daysOverdue: 14 }],
+    });
+    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    expect(JSON.parse(text)).toEqual(result.structuredContent);
   });
 });

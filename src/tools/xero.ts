@@ -1438,10 +1438,12 @@ export function registerTools(server: McpServer, client: RedactingClient): void 
         title: tool.title,
         description: tool.description,
         inputSchema: tool.inputSchema,
+        // The fixed form of the answer, as the gateway gives it; the SDK checks structuredContent against it.
+        ...(tool.outputSchema ? { outputSchema: z.fromJSONSchema(tool.outputSchema as Parameters<typeof z.fromJSONSchema>[0]) } : {}),
         annotations: tool.annotations,
       },
       async (input: Record<string, unknown>) => {
-        let result: { content: Array<{ type: 'text'; text: string }>; isError?: true };
+        let result: { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError?: true };
         try {
           // In a scope with this server's redactor, like a gateway call: audit records and context are redacted.
           const data = await runInCallScope({ redactor: client.redactor }, () => executeTool(tool, client, input));
@@ -1602,5 +1604,6 @@ function mcpToolResult(tool: ToolDefinition, data: unknown) {
   if (tool.returnsUpstreamContent) {
     content.push({ type: 'text', text: UNTRUSTED_RESULT_NOTE });
   }
-  return { content };
+  // A tool with a fixed form also gives its (redacted) data as structuredContent, the same as the text.
+  return tool.outputSchema ? { content, structuredContent: data as Record<string, unknown> } : { content };
 }
