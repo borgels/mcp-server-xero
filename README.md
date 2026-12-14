@@ -13,9 +13,9 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Xero](ht
 The answers below are shortened. The organization, contacts and numbers are made up.
 
 **"Who owes us money, and how much is overdue?"**
-> 12 customers owe 86,420.00 in total; 31,900.00 is overdue. Harbour Foods owes the most: 18,250.00, of which 9,600.00 is more than 30 days late.
+> 7 customers have 31,900.00 overdue on 15 invoices. Harbour Foods owes the most: 9,600.00, the oldest 41 days late. 4,150.00 is more than 60 days late.
 
-Uses `xero_list_invoices` and `xero_get_aged_receivables`.
+Uses `xero_overdue_by_customer`.
 
 **"Draft an invoice to Bluebell Cafés for 20 hours of consulting at 950 an hour, due in 14 days."**
 > Draft invoice INV-0418 for Bluebell Cafés: 20 × consulting at 950.00, 19,000.00 plus tax, due on 22 December. Not approved or sent.
@@ -46,16 +46,16 @@ Uses `xero_get_profit_and_loss`.
 | Purchases | Bills and purchase orders: read, create, change, approve, delete a draft |
 | Payments and bank | Read payments and bank transactions; register a payment in the accounts; use a credit note against an invoice |
 | Bookkeeping | Chart of accounts, tax rates and tracking categories (read); manual journals; attach files |
-| Reports | Balance sheet, profit and loss, trial balance, aged receivables and payables |
+| Reports | Balance sheet, profit and loss, trial balance, aged receivables and payables, overdue invoices per customer |
 
 Every tool, with what it checks and what is not covered yet, is in [docs/tools.md](docs/tools.md).
 
 ## Quick start
 
-Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](docs/configuration.md#access-to-xero)). The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-xero/releases) (replace `0.2.1` with the version you want):
+Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](docs/configuration.md#access-to-xero)). The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-xero/releases) (replace `0.3.0` with the version you want):
 
 ```bash
-npm install -g https://github.com/borgels/mcp-server-xero/releases/download/v0.2.1/mcp-server-xero-0.2.1.tgz
+npm install -g https://github.com/borgels/mcp-server-xero/releases/download/v0.3.0/mcp-server-xero-0.3.0.tgz
 ```
 
 This puts the `mcp-server-xero` command (the stdio server) on your PATH. Or build from source:
