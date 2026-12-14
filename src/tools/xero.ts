@@ -95,6 +95,12 @@ import {
   validatePolicyConfig,
 } from '../xero/policy.js';
 import { daysBetween, GUID_PATTERN, isGuid, isIsoDate } from '../xero/values.js';
+import {
+  getOverdueByCustomer,
+  OVERDUE_DEFAULT_LIMIT,
+  OVERDUE_MAX_LIMIT,
+  OVERDUE_OUTPUT_SCHEMA,
+} from '../xero/overdue.js';
 
 type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof DELETE_TOOL_ANNOTATIONS;
 
@@ -192,6 +198,11 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
   broad?: boolean;
   /** Write tools: what the change does. */
   change?: XeroChangeSpec;
+  /**
+   * The fixed form of the answer (MCP outputSchema, JSON Schema with an object root), on the tools whose answer the
+   * server composes itself. The gateway gives it in the tool's definition and the answer as structuredContent.
+   */
+  outputSchema?: Readonly<Record<string, unknown>>;
   /** True when a person should confirm each call outside the chat. No tool here moves money, so none is. */
   requiresConfirmation?: boolean;
   /** Cross-field checks the schema shape cannot express. Returns a refusal or undefined. */
@@ -1307,6 +1318,27 @@ export const XERO_TOOLS: ToolDefinition[] = [
     upstream: [READ_BACK('/Reports/AgedPayablesByContact')],
     check: input => period(input),
     handler: async (client, input) => getAgedReport(client, 'AgedPayablesByContact', input),
+  }),
+  defineTool({
+    name: 'xero_overdue_by_customer',
+    title: 'Overdue invoices per customer (Xero)',
+    description:
+      `Who owes us money: the approved sales invoices (ACCREC, AUTHORISED) with something left to pay and a due date before today, summed per customer and sorted by the overdue amount, largest first. Per customer: the contact id, name, what is left to pay (AmountDue: payments, credit notes and prepayments used against the invoice are taken off) in the base currency, the number of overdue invoices, the oldest due date and how many days overdue it is today (in the organisation's time zone). Totals and the age brackets (1-30, 31-60, 61-90, over 90 days) cover all customers; limit (default ${OVERDUE_DEFAULT_LIMIT}, at most ${OVERDUE_MAX_LIMIT}) caps the list. An invoice in another currency is counted in notInBaseCurrency and left out of the sums, since Xero gives its amount due only in that currency. complete is false when there were more overdue invoices than one call reads. Only sums per customer and the oldest due date; no invoice lines, references or addresses.`,
+    inputShape: {
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(OVERDUE_MAX_LIMIT)
+        .optional()
+        .describe(`The most customers to list, largest overdue amount first (default ${OVERDUE_DEFAULT_LIMIT}). The totals cover all customers.`),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Summed the overdue invoices per customer.',
+    upstream: [READ_BACK('/Organisation'), READ_BACK('/Invoices')],
+    outputSchema: OVERDUE_OUTPUT_SCHEMA,
+    handler: async (client, input) => getOverdueByCustomer(client, input),
   }),
 ];
 

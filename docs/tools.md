@@ -45,6 +45,7 @@ Every tool the server offers, what it never does, and how it keeps within Xero's
 | `xero_attach_file` *(write)* | Attach a file (PDF, image, CSV, text, Word or Excel; at most 10 MB) to one of those. |
 | `xero_get_balance_sheet` / `xero_get_profit_and_loss` / `xero_get_trial_balance` | Reports. |
 | `xero_get_aged_receivables` / `xero_get_aged_payables` | What one customer owes, or what is owed to one supplier, by age. |
+| `xero_overdue_by_customer` | Who owes us money: approved sales invoices with an amount due and a due date before today (in the organisation's time zone), summed per customer in the base currency, largest first, with totals, age brackets (1-30, 31-60, 61-90, over 90 days) and the oldest due date. Invoices in another currency are only counted (`notInBaseCurrency`): Xero gives their amount due in that currency only. The answer has a fixed form (`outputSchema`, `structuredContent` on the gateway); `complete` is false past 10 pages of 1,000 invoices. |
 
 Every change to an existing record reads it first and checks its status: an approved, paid, posted or sent document is refused with our own text, and nothing is sent. A delete sets the status of a draft to DELETED and answers with `deleted` and the record's number and status under `before`. Answers keep Xero's field names, with Xero's dates (`/Date(...)/`) as ISO dates, the duplicate `...DateString` fields dropped, and Xero's `ValidationErrors` and `Warnings` reduced to their number.
 

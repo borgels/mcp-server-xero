@@ -320,6 +320,7 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
   get_trial_balance: { date: '2026-10-31' },
   get_aged_receivables: { contactId: g(21) },
   get_aged_payables: { contactId: g(21) },
+  overdue_by_customer: { limit: 5 },
 };
 
 /** The id field of each collection's records. */

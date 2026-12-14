@@ -1,7 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
+- New tool `xero_overdue_by_customer` ("who owes us money?"): the approved sales invoices (ACCREC, AUTHORISED) with
+  an amount due and a due date before today, summed per customer (Xero contact: `customerId` is the ContactID, `name`
+  the contact's name) in the base currency, largest first (`limit`, default 10, at most 50). The answer has a fixed
+  form: `currency`, `asOf`, `complete`, `notInBaseCurrency`, `totals`, `byAge` (1-30, 31-60, 61-90, over 90 days),
+  `ageUnknown` and `customers` with the oldest due date and days overdue. Sums are made in whole cents. "Today" is in
+  the organisation's time zone (Organisation.Timezone; Europe/Copenhagen when it is not one we know). An invoice in
+  another currency is counted in `notInBaseCurrency` and left out of the sums: Xero gives its amount due only in that
+  currency, and it is not converted. At most 10 pages of 1,000 invoices are read; past that `complete` is false.
+  Only sums per customer leave the server: no invoice numbers, lines, references or addresses.
+- The gateway definitions and `xeroToolCatalog` give `outputSchema` for a tool whose answer has a fixed form; the
+  `structuredContent` of a successful call always fits it.
 - The package is not on npm: README and server.json no longer offer `npx`; install from the tarball on the GitHub
   release. `release.yml` attaches the tarball to a release for the tag and skips npm and the MCP Registry until the
   repository variable `NPM_PUBLISH` is `true`.
