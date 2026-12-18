@@ -52,10 +52,10 @@ Every tool, with what it checks and what is not covered yet, is in [docs/tools.m
 
 ## Quick start
 
-Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](docs/configuration.md#access-to-xero)). The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-xero/releases) (replace `0.3.0` with the version you want):
+Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](docs/configuration.md#access-to-xero)). The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-xero/releases) (replace `0.4.0` with the version you want):
 
 ```bash
-npm install -g https://github.com/borgels/mcp-server-xero/releases/download/v0.3.0/mcp-server-xero-0.3.0.tgz
+npm install -g https://github.com/borgels/mcp-server-xero/releases/download/v0.4.0/mcp-server-xero-0.4.0.tgz
 ```
 
 This puts the `mcp-server-xero` command (the stdio server) on your PATH. Or build from source:

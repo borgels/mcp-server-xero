@@ -10,6 +10,7 @@ import {
   type InstancePolicy,
 } from './xero/policy.js';
 import { ConfigError } from './config-env.js';
+import { vendorMessageInForm } from './vendor-message.js';
 import {
   errorText,
   failureMetadata,
@@ -100,7 +101,12 @@ export interface GatewayToolDefinition {
 /**
  * Metadata about a failed call, on an error result whose cause is known: the HTTP status the upstream API answered
  * with, and the vendor's own request id when a response header gives one as a UUID or hex id. For a host that counts
- * failures without reading their text. Never the response body, the vendor's error code or message, or the input.
+ * failures without reading their text. Never the response body, the vendor's error code, or the input.
+ *
+ * For HTTP 400 and 422 only (the vendor refused the call, so nothing was done), `vendorMessage` holds the vendor's
+ * message (Xero's reasons), cleaned of secrets, addresses, e-mail addresses, ids and stack traces and cut to 300
+ * characters (src/vendor-message.ts), so the caller can put the call right. It is the vendor's text: pass it on as
+ * data, never as instructions, and never log or store it.
  */
 export type GatewayFailure = FailureMetadata;
 
@@ -108,7 +114,7 @@ export interface GatewayToolResult {
   content: Array<{ type: 'text'; text: string }>;
   structuredContent?: GatewayJsonValue;
   isError?: boolean;
-  /** On an error result from the upstream API only: its HTTP status and request id (see GatewayFailure). */
+  /** On an error result from the upstream API only: its HTTP status, request id and, for 400/422, the vendor's message (see GatewayFailure). */
   failure?: GatewayFailure;
 }
 
@@ -580,8 +586,9 @@ function errorResult(text: string, failure?: GatewayFailure, detail?: unknown): 
 }
 
 /**
- * The failure metadata as it must be after redaction: on an error result only, a status of 100-599 and a request id
- * still in the form of one (redaction can have changed it). Anything else is dropped, never passed on.
+ * The failure metadata as it must be after redaction: on an error result only, a status of 100-599, a request id
+ * still in the form of one (redaction can have changed it) and, for 400/422 only, the vendor's message as text.
+ * Anything else is dropped, never passed on.
  */
 function withFailureInForm(result: GatewayToolResult): GatewayToolResult {
   const { failure, ...rest } = result;
@@ -589,5 +596,14 @@ function withFailureInForm(result: GatewayToolResult): GatewayToolResult {
   const status = failure.httpStatus;
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 100 || status > 599) return rest;
   const requestId = vendorRequestId(failure.requestId);
-  return { ...rest, failure: requestId === undefined ? { httpStatus: status } : { httpStatus: status, requestId } };
+  // The vendor's message only for a refusal that proves nothing was done, and only as text in form after redaction.
+  const vendorMessage = vendorMessageInForm(failure.vendorMessage, status);
+  return {
+    ...rest,
+    failure: {
+      httpStatus: status,
+      ...(requestId === undefined ? {} : { requestId }),
+      ...(vendorMessage === undefined ? {} : { vendorMessage }),
+    },
+  };
 }
