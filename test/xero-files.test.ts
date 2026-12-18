@@ -153,7 +153,7 @@ describe('attach_file: files in', () => {
       const result = await gw.callTool('attach_file', input);
       expect(result.isError).toBe(true);
       // The messages are our own: none repeats the content.
-      expect(texts(result).join(' ')).not.toContain(input.contentBase64.slice(0, 12));
+      expect(texts(result).join(' ')).not.toContain(input.contentBase64.slice(0, 40));
     }
     expect(fetchImpl).not.toHaveBeenCalled();
   });

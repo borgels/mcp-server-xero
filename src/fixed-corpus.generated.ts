@@ -615,7 +615,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "One bank transaction with its lines and whether it is reconciled.",
   "One contact with addresses, phones, persons, payment terms, default accounts and balances. Bank details are never shown.",
   "One credit note with lines, allocations to invoices and remaining credit.",
-  "One file attached to an invoice, credit note, bank transaction, contact, manual journal, quote or purchase order, as a short-lived link the person can open (attachmentId from list_attachments), with its name, type and size. A small JPEG or PNG is also shown. The file itself is never in the answer. Only where the host gives file links.",
+  "One file attached to an invoice, credit note, bank transaction, contact, manual journal, quote or purchase order, as a link the person can open for a while (attachmentId from list_attachments), with its name, type and size. A small JPEG or PNG is also shown. The file itself is never in the answer. Only where the host gives file links.",
   "One invoice or bill with its lines, payments, credit notes used against it, status and totals.",
   "One item.",
   "One manual journal with its lines.",

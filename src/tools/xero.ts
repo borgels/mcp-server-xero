@@ -1270,7 +1270,7 @@ export const XERO_TOOLS: ToolDefinition[] = [
     name: 'xero_get_attachment',
     title: 'Open attachment (Xero)',
     description:
-      'One file attached to an invoice, credit note, bank transaction, contact, manual journal, quote or purchase order, as a short-lived link the person can open (attachmentId from list_attachments), with its name, type and size. A small JPEG or PNG is also shown. The file itself is never in the answer. Only where the host gives file links.',
+      'One file attached to an invoice, credit note, bank transaction, contact, manual journal, quote or purchase order, as a link the person can open for a while (attachmentId from list_attachments), with its name, type and size. A small JPEG or PNG is also shown. The file itself is never in the answer. Only where the host gives file links.',
     inputShape: {
       recordType: z.enum(ATTACHABLE).describe('The kind of record.'),
       recordId: guid('The record.'),
