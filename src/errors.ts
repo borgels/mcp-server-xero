@@ -302,9 +302,10 @@ export class XeroHttpError extends Error {
 
   /**
    * For HTTP 400 and 422 only: the vendor's message, already cleaned (src/vendor-message.ts). Never part of the
-   * message, so it never reaches an audit record or a log line; failureMetadata passes it on.
+   * message, and not enumerable, so it never reaches an audit record or a log line, also not when the error itself is
+   * serialised or printed; failureMetadata passes it on.
    */
-  readonly vendorMessage?: string;
+  declare readonly vendorMessage?: string;
 
   constructor(input: {
     status: number;
@@ -328,7 +329,9 @@ export class XeroHttpError extends Error {
     this.retryAfter = retryMs === undefined ? undefined : String(Math.ceil(retryMs / 1000));
     this.requestId = vendorRequestId(input.requestId);
     const vendorMessage = vendorMessageInForm(input.vendorMessage, input.status);
-    if (vendorMessage !== undefined) this.vendorMessage = vendorMessage;
+    if (vendorMessage !== undefined) {
+      Object.defineProperty(this, 'vendorMessage', { value: vendorMessage, enumerable: false, writable: false });
+    }
   }
 }
 

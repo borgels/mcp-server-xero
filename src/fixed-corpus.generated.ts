@@ -1129,6 +1129,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "validation",
   "validationErrors",
   "validationMessages",
+  "vendorMessage",
   "violations",
   "warnings",
   "withheld",

@@ -578,10 +578,10 @@ export class XeroClient implements UpstreamClient {
           // and cut short (xeroErrorReasons). Nothing of the body goes into the message or an audit record.
           const xeroMessages = await readErrorReasons(response, this.redactor);
           // A refusal that proves nothing was done (400, 422) also gives the same reasons as the vendor's message, for
-          // the caller alone: cleaned again of addresses, ids and pieces of the key (src/vendor-message.ts). The body
-          // is read once.
+          // the caller alone: cleaned again of the key (whole), addresses and ids (src/vendor-message.ts). The body is
+          // read once.
           const vendorMessage = carriesVendorMessage(response.status)
-            ? vendorMessageFrom(xeroMessages, this.redactor.forRecords.redact)
+            ? vendorMessageFrom(xeroMessages, text => this.redactor.redact(text))
             : undefined;
           throw new XeroHttpError({
             status: response.status,

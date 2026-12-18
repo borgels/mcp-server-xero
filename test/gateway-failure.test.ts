@@ -235,17 +235,29 @@ describe('the vendor message on a refusal', () => {
     expect(result.failure).toEqual({ httpStatus: 422, vendorMessage: 'The end date must be after the start date.' });
   });
 
-  it('cleans the key (whole and in pieces), addresses, e-mail addresses and ids out of it', async () => {
+  it('cleans the key, addresses, e-mail addresses and ids out of it', async () => {
     const body = {
-      Message: `Rejected ${KEY} and gggg-wwww-vvvv from https://api.example.test/x/1 for jane@example.com, id ${UUID}, cpr 010190-1234, see 10.0.0.12`,
+      Message: `Rejected ${KEY} from https://api.example.test/x/1 for jane@example.com, id ${UUID}, cpr 010190-1234, see 10.0.0.12`,
     };
     const result = await gatewayAnswering(400, {}, body).callTool(TOOL, INPUT);
     const message = result.failure?.vendorMessage ?? '';
-    expect(message).toMatch(/^Rejected ‹redacted› and .*from ‹redacted› for ‹redacted›, id ‹redacted›, cpr ‹redacted›, see ‹redacted›$/);
+    expect(message).toMatch(/^Rejected ‹redacted› from ‹redacted› for ‹redacted›, id ‹redacted›, cpr ‹redacted›, see ‹redacted›$/);
     for (const leak of ['api.example.test', 'jane@', UUID, '010190', '10.0.0.12']) expect(message).not.toContain(leak);
-    // Not even a piece of the key: every run of six of its characters is gone.
-    for (let start = 0; start + 6 <= KEY.length; start += 1) expect(message).not.toContain(KEY.slice(start, start + 6));
     expect(JSON.stringify(result)).not.toContain(KEY);
+  });
+
+  it('redacts the key whole only, so it never shows which pieces are part of it', async () => {
+    const piece = KEY.slice(0, 9);
+    const result = await gatewayAnswering(400, {}, { Message: `name ${piece} is taken` }).callTool(TOOL, INPUT);
+    expect(result.failure?.vendorMessage).toBe(`name ${piece} is taken`);
+  });
+
+  it('is not part of the error when it is serialised or printed', () => {
+    const error = new XeroHttpError({ status: 422, url: `${BASE}/items`, vendorMessage: 'name is required' });
+    expect(error.vendorMessage).toBe('name is required');
+    expect(JSON.stringify(error)).not.toContain('name is required');
+    expect(Object.keys(error)).not.toContain('vendorMessage');
+    expect(new XeroHttpError({ status: 409, url: `${BASE}/items`, vendorMessage: 'x' }).vendorMessage).toBeUndefined();
   });
 
   it('is cut to 300 characters', async () => {
