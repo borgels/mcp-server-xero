@@ -12,6 +12,7 @@ import {
   UpstreamRedirectError,
   xeroErrorReasons,
 } from '../errors.js';
+import { carriesVendorMessage, vendorMessageFrom } from '../vendor-message.js';
 import { USER_AGENT } from '../version.js';
 import { isTenantId } from './values.js';
 
@@ -576,6 +577,12 @@ export class XeroClient implements UpstreamClient {
           // Only Xero's documented reasons are read from the body, as data beside our own message: cleaned, redacted
           // and cut short (xeroErrorReasons). Nothing of the body goes into the message or an audit record.
           const xeroMessages = await readErrorReasons(response, this.redactor);
+          // A refusal that proves nothing was done (400, 422) also gives the same reasons as the vendor's message, for
+          // the caller alone: cleaned again of addresses, ids and pieces of the key (src/vendor-message.ts). The body
+          // is read once.
+          const vendorMessage = carriesVendorMessage(response.status)
+            ? vendorMessageFrom(xeroMessages, this.redactor.forRecords.redact)
+            : undefined;
           throw new XeroHttpError({
             status: response.status,
             url: describeUrl(url),
@@ -584,6 +591,7 @@ export class XeroClient implements UpstreamClient {
             rateLimitProblem: response.headers.get('x-rate-limit-problem'),
             xeroMessages,
             limitsRemaining: limitsRemainingFrom(response.headers),
+            ...(vendorMessage === undefined ? {} : { vendorMessage }),
           });
         }
         return { body: (await readResponseBody(response, this.maxResponseBytes)) as T };

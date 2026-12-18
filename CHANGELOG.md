@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- The vendor's message on a refusal (`src/vendor-message.ts`, shared with every server): for HTTP 400 and 422 only,
+  the answers that prove the call was refused and nothing was done, a gateway error result carries Xero's reasons as
+  `failure.vendorMessage`, so the caller can put the call right. The body is read once: the text is built from the
+  reasons already taken from it (`xeroMessages`: `Message`, a problem's `detail`, every `ValidationErrors[].Message`
+  under `Elements`), cleaned again of the instance's key (whole and in pieces), credentials, addresses, e-mail
+  addresses, long ids, personal numbers, stack traces and control characters, and cut to 300 characters after it is
+  cleaned. It is never in an audit record or a log line, and never given for any other status. The error text and
+  `structuredContent` are as before.
+- New `test/vendor-message.test.ts`; `test/gateway-failure.test.ts` covers a validation error, a message that is
+  cleaned, other statuses without it and an audit record without it.
+
 ## 0.3.0
 
 - New tool `xero_overdue_by_customer` ("who owes us money?"): the approved sales invoices (ACCREC, AUTHORISED) with

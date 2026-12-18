@@ -1,5 +1,6 @@
 // Failure metadata on gateway error results: the upstream API's HTTP status and its request id (a UUID or hex id
-// only), for a host that counts failures without reading their text. Never the body, the vendor's code or message.
+// only), for a host that counts failures without reading their text. Never the body or the vendor's code; the vendor's
+// message only for HTTP 400 and 422, cleaned (src/vendor-message.ts).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { failureMetadata, XeroHttpError, XeroTokenError, REQUEST_ID_HEADERS, requestIdFrom, UpstreamRedirectError, vendorRequestId } from '../src/errors.js';
 import { createXeroGateway } from '../src/gateway.js';
@@ -86,6 +87,14 @@ describe('vendorRequestId', () => {
       requestId: UUID,
     });
     expect(failureMetadata(new XeroTokenError(401, UUID))).toEqual({ httpStatus: 401, requestId: UUID });
+    expect(failureMetadata(new XeroHttpError({ status: 422, url: `${BASE}/items/1`, vendorMessage: 'Name is required' }))).toEqual({
+      httpStatus: 422,
+      vendorMessage: 'Name is required',
+    });
+    // The vendor's message only for 400 and 422.
+    expect(failureMetadata(new XeroHttpError({ status: 404, url: `${BASE}/items/1`, vendorMessage: 'Name is required' }))).toEqual({
+      httpStatus: 404,
+    });
     expect(failureMetadata(new Error('boom'))).toBeUndefined();
     expect(failureMetadata('boom')).toBeUndefined();
   });
@@ -112,6 +121,7 @@ describe('gateway error results', () => {
   });
 
   it('carry the status alone when the request id is not in the form of one', async () => {
+    // The body has none of Xero's documented reason fields (Message, detail, ValidationErrors), so no vendor message.
     const result = await gatewayAnswering(422, { 'x-request-id': 'Jane Doe <jane@example.com>' }).callTool(TOOL, INPUT);
     expect(result.failure).toEqual({ httpStatus: 422 });
     expect(JSON.stringify(result)).not.toContain('jane@example.com');
@@ -177,5 +187,106 @@ describe('gateway error results', () => {
     const result = await gatewayAnswering(200, { 'x-request-id': UUID }, { Contacts: [{ ContactID: '00000000-0000-4000-8000-000000000021', Name: 'A' }] }).callTool(TOOL, INPUT);
     expect(result.isError).toBeUndefined();
     expect(result.failure).toBeUndefined();
+  });
+});
+
+/** Xero's error body for a refused PUT or POST (Type ValidationException, one element per object), made-up content. */
+const VALIDATION_BODY = {
+  ErrorNumber: 10,
+  Type: 'ValidationException',
+  Message: 'A validation exception occurred',
+  Elements: [
+    {
+      InvoiceID: '00000000-0000-4000-8000-000000000007',
+      Contact: { Name: 'Voorbeeld Klant' },
+      ValidationErrors: [
+        { Message: "Account code '999' is not a valid code for this document." },
+        { Message: 'Invoice not of valid status for modification' },
+      ],
+      LineItems: [
+        {
+          Description: 'Advies',
+          ValidationErrors: [{ Message: "The TaxType code 'XYZ' does not exist or cannot be used for this type of transaction." }],
+        },
+      ],
+    },
+  ],
+};
+
+describe('the vendor message on a refusal', () => {
+  it("carries Xero's validation messages of every element and its lines (400)", async () => {
+    const result = await gatewayAnswering(400, { [REQUEST_ID_HEADERS[0]!]: UUID }, VALIDATION_BODY).callTool(TOOL, INPUT);
+    expect(result.isError).toBe(true);
+    expect(result.failure).toEqual({
+      httpStatus: 400,
+      requestId: UUID,
+      vendorMessage:
+        "A validation exception occurred. Account code '999' is not a valid code for this document. " +
+        'Invoice not of valid status for modification. ' +
+        "The TaxType code 'XYZ' does not exist or cannot be used for this type of transaction.",
+    });
+    // Nothing else of the body: not the contact's name, not the line text, not the exception type.
+    expect(JSON.stringify(result.failure)).not.toMatch(/Voorbeeld|Advies|ValidationException/);
+  });
+
+  it("carries a problem's detail on a 422", async () => {
+    const body = { title: 'Validation error', status: 422, detail: 'The end date must be after the start date.' };
+    const result = await gatewayAnswering(422, {}, body).callTool(TOOL, INPUT);
+    expect(result.failure).toEqual({ httpStatus: 422, vendorMessage: 'The end date must be after the start date.' });
+  });
+
+  it('cleans the key (whole and in pieces), addresses, e-mail addresses and ids out of it', async () => {
+    const body = {
+      Message: `Rejected ${KEY} and gggg-wwww-vvvv from https://api.example.test/x/1 for jane@example.com, id ${UUID}, cpr 010190-1234, see 10.0.0.12`,
+    };
+    const result = await gatewayAnswering(400, {}, body).callTool(TOOL, INPUT);
+    const message = result.failure?.vendorMessage ?? '';
+    expect(message).toMatch(/^Rejected ‹redacted› and .*from ‹redacted› for ‹redacted›, id ‹redacted›, cpr ‹redacted›, see ‹redacted›$/);
+    for (const leak of ['api.example.test', 'jane@', UUID, '010190', '10.0.0.12']) expect(message).not.toContain(leak);
+    // Not even a piece of the key: every run of six of its characters is gone.
+    for (let start = 0; start + 6 <= KEY.length; start += 1) expect(message).not.toContain(KEY.slice(start, start + 6));
+    expect(JSON.stringify(result)).not.toContain(KEY);
+  });
+
+  it('is cut to 300 characters', async () => {
+    const result = await gatewayAnswering(400, {}, { Message: 'word '.repeat(200) }).callTool(TOOL, INPUT);
+    const message = result.failure?.vendorMessage ?? '';
+    expect([...message].length).toBeLessThanOrEqual(300);
+    expect(message.endsWith('…')).toBe(true);
+  });
+
+  it("is never given for any other status, nor without a reason of Xero's", async () => {
+    for (const status of [403, 404, 409, 429, 500, 503]) {
+      const result = await gatewayAnswering(status, {}, { Message: 'Field amount is wrong' }).callTool(TOOL, INPUT);
+      expect(result.isError).toBe(true);
+      expect(result.failure).toEqual({ httpStatus: status });
+    }
+    const html = await gatewayWith((async () =>
+      new Response('<html><body>Bad request</body></html>', { status: 400, headers: { 'content-type': 'text/html' } })) as typeof fetch).callTool(
+      TOOL,
+      INPUT,
+    );
+    expect(html.failure).toEqual({ httpStatus: 400 });
+  });
+
+  it('is never in the error text of its own, nor in an audit record', async () => {
+    const records: unknown[] = [];
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ Message: 'Name must not contain Jane Doe' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    const gw = testGateway({
+      accessToken: KEY,
+      baseUrl: BASE,
+      fetchImpl,
+      retryBudgetMs: 0,
+      policy: { enableWrites: true, audit: (record: unknown) => void records.push(record) },
+    });
+    const result = await gw.callTool(TOOL, INPUT);
+    expect(result.failure?.vendorMessage).toBe('Name must not contain Jane Doe');
+    expect(result.content[0]?.text).not.toContain('vendorMessage');
+    expect(records.length).toBeGreaterThan(0);
+    expect(JSON.stringify(records)).not.toContain('Jane Doe');
   });
 });
