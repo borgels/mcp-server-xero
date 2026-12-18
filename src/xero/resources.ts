@@ -1,6 +1,18 @@
+import {
+  FILE_LINKS_UNAVAILABLE,
+  fileReference,
+  inlineImage,
+  MAX_INLINE_IMAGE_BYTES,
+  readStreamUpTo,
+  safeContentType,
+  safeFileName,
+  withImages,
+  type InlineImage,
+} from '../attachments.js';
 import { XeroHttpError, XeroTokenError } from '../errors.js';
 import { encodePathParam } from '../path-params.js';
 import { ACCOUNTING, CONNECTIONS_PATH, type QueryValue, type UpstreamClient } from './client.js';
+import { currentFileLinks } from './policy.js';
 import { fromXeroDate, isGuid, xeroDateTime } from './values.js';
 
 /**
@@ -516,11 +528,117 @@ export async function getManualJournal(client: UpstreamClient, input: { manualJo
 }
 
 // ---------------------------------------------------------------------------
-// Attachments (the list only; files are not downloaded)
+// Attachments: the list, and one file as a link (src/attachments.ts). The bytes never go into an answer.
 
 export async function listAttachments(client: UpstreamClient, input: { recordType: Attachable; recordId: string }): Promise<Json> {
   const { rows } = records(await client.get(recordPath(input.recordType, input.recordId, 'recordId', '/Attachments')), 'Attachments');
   return { attachments: rows };
+}
+
+/** The download name when Xero gives none that can be used: fixed, never built from a value. */
+export const FALLBACK_ATTACHMENT_NAME = 'xero-attachment';
+
+/** An attachment named by its record and its AttachmentID: the ids a file link carries. */
+export interface AttachmentIds {
+  recordType: Attachable;
+  recordId: string;
+  attachmentId: string;
+}
+
+/** An attachment's name, type and size as Xero lists them, made safe. */
+interface AttachmentMetadata {
+  fileName: string;
+  contentType: string;
+  sizeBytes?: number;
+}
+
+/**
+ * The attachment's metadata from the record's list of attachments (Xero has no read of one attachment's metadata).
+ * An id that is not on the list is refused with our own text.
+ */
+async function attachmentMetadata(client: UpstreamClient, input: AttachmentIds): Promise<AttachmentMetadata> {
+  if (!isGuid(input.attachmentId)) throw new Error('attachmentId must be a GUID.');
+  const { rows } = records(await client.get(recordPath(input.recordType, input.recordId, 'recordId', '/Attachments')), 'Attachments');
+  const id = input.attachmentId.toLowerCase();
+  const found = rows.find(row => typeof row.AttachmentID === 'string' && (row.AttachmentID as string).toLowerCase() === id);
+  if (!found) throw new Error('The record has no attachment with that attachmentId (see list_attachments).');
+  const size = found.ContentLength;
+  return {
+    fileName: safeFileName(found.FileName, FALLBACK_ATTACHMENT_NAME),
+    contentType: inertType(found.MimeType),
+    ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+  };
+}
+
+/** Types a browser runs or renders as a page: given on as application/octet-stream, so a link never opens as a page. */
+const ACTIVE_TYPE = /(html|javascript|ecmascript|svg|xml)/;
+
+/** A content type as it may go on to a person's browser: `type/subtype` only, and inert. */
+function inertType(value: unknown): string {
+  const type = safeContentType(value);
+  return ACTIVE_TYPE.test(type) ? 'application/octet-stream' : type;
+}
+
+/** The path of an attachment's content, by its AttachmentID. */
+function attachmentContentPath(input: AttachmentIds): string {
+  return recordPath(input.recordType, input.recordId, 'recordId', `/Attachments/${encodePathParam(input.attachmentId.toLowerCase(), 'attachmentId')}`);
+}
+
+/** Types Xero is asked for as they are; anything else is asked for as any type. */
+function acceptFor(contentType: string): string {
+  return contentType === 'application/octet-stream' ? '*/*' : contentType;
+}
+
+/** A small JPEG or PNG to show next to the link, or none. A failure here never fails the answer: the link is enough. */
+async function smallImage(client: UpstreamClient, input: AttachmentIds, metadata: AttachmentMetadata): Promise<InlineImage | undefined> {
+  if (metadata.contentType !== 'image/jpeg' && metadata.contentType !== 'image/png') return undefined;
+  if (metadata.sizeBytes !== undefined && metadata.sizeBytes > MAX_INLINE_IMAGE_BYTES) return undefined;
+  try {
+    const stream = await client.openStream(attachmentContentPath(input), metadata.contentType);
+    const bytes = await readStreamUpTo(stream.body, MAX_INLINE_IMAGE_BYTES);
+    return bytes ? inlineImage(bytes) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * xero_get_attachment: one attachment as a short-lived link from the host (fileLinks), with its name, type and size;
+ * a JPEG or PNG of at most MAX_INLINE_IMAGE_BYTES is also shown as an image. Refused before anything is sent when the
+ * host gives no file links (and on the MCP server, which has none).
+ */
+export async function getAttachment(client: UpstreamClient, input: AttachmentIds): Promise<unknown> {
+  const links = currentFileLinks();
+  if (!links) throw new Error(FILE_LINKS_UNAVAILABLE);
+  const metadata = await attachmentMetadata(client, input);
+  const link = await links({
+    ids: { recordType: input.recordType, recordId: input.recordId.toLowerCase(), attachmentId: input.attachmentId.toLowerCase() },
+    ...metadata,
+  });
+  const reference = fileReference(metadata, link);
+  const image = await smallImage(client, input, metadata);
+  return withImages({ attachment: reference }, image ? [image] : []);
+}
+
+/** A file opened for the gateway's openFile: the body as it arrives, and the name, type and size to give it. */
+export interface OpenedUpstreamFile {
+  body: ReadableStream<Uint8Array>;
+  fileName: string;
+  contentType: string;
+  sizeBytes?: number;
+}
+
+/** Open an attachment as a stream, for a link made by xero_get_attachment. The metadata is read again, so the name is Xero's current one. */
+export async function openAttachment(client: UpstreamClient, input: AttachmentIds): Promise<OpenedUpstreamFile> {
+  const metadata = await attachmentMetadata(client, input);
+  const stream = await client.openStream(attachmentContentPath(input), acceptFor(metadata.contentType));
+  const sizeBytes = metadata.sizeBytes ?? stream.sizeBytes;
+  return {
+    body: stream.body,
+    fileName: metadata.fileName,
+    contentType: metadata.contentType === 'application/octet-stream' ? inertType(stream.contentType) : metadata.contentType,
+    ...(sizeBytes === undefined ? {} : { sizeBytes }),
+  };
 }
 
 // ---------------------------------------------------------------------------

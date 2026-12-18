@@ -156,6 +156,7 @@ const ID_FIELDS = [
   'manualJournalId',
   'recordId',
   'recordType',
+  'attachmentId',
   'accountId',
   'accountCode',
   'brandingThemeId',

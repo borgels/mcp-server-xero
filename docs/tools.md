@@ -42,14 +42,15 @@ Every tool the server offers, what it never does, and how it keeps within Xero's
 | `xero_create_manual_journal` / `xero_update_manual_journal` / `xero_post_manual_journal` *(write)* | Make, change and post a manual journal; the lines must balance. |
 | `xero_delete_manual_journal_draft` *(delete)* | Delete a draft manual journal. |
 | `xero_list_attachments` | The files on an invoice, credit note, bank transaction, contact, manual journal, quote or purchase order. |
-| `xero_attach_file` *(write)* | Attach a file (PDF, image, CSV, text, Word or Excel; at most 10 MB) to one of those. |
+| `xero_get_attachment` | One of those files as a short-lived link from the host, with its name, type and size; a small JPEG or PNG is also shown. Embedded only: the host must give file links (see [embedding](embedding.md)); on the MCP server it is refused. |
+| `xero_attach_file` *(write)* | Attach a file (PDF, image, CSV, text, Word or Excel; at most 10 MB) to one of those. The file is checked with the shared attachments code: strict base64 (no line breaks, no `data:` prefix), the size from its length before it is decoded, and a PDF or an image must be the type its first bytes say; text must be UTF-8 and xlsx/docx a zip. |
 | `xero_get_balance_sheet` / `xero_get_profit_and_loss` / `xero_get_trial_balance` | Reports. |
 | `xero_get_aged_receivables` / `xero_get_aged_payables` | What one customer owes, or what is owed to one supplier, by age. |
 | `xero_overdue_by_customer` | Who owes us money: approved sales invoices with an amount due and a due date before today (in the organisation's time zone), summed per customer in the base currency, largest first, with totals, age brackets (1-30, 31-60, 61-90, over 90 days) and the oldest due date. Invoices in another currency are only counted (`notInBaseCurrency`): Xero gives their amount due in that currency only. The answer has a fixed form (`outputSchema`, `structuredContent` on the gateway); `complete` is false past 10 pages of 1,000 invoices. |
 
 Every change to an existing record reads it first and checks its status: an approved, paid, posted or sent document is refused with our own text, and nothing is sent. A delete sets the status of a draft to DELETED and answers with `deleted` and the record's number and status under `before`. Answers keep Xero's field names, with Xero's dates (`/Date(...)/`) as ISO dates, the duplicate `...DateString` fields dropped, and Xero's `ValidationErrors` and `Warnings` reduced to their number.
 
-Not covered yet: receive and spend money (creating bank transactions), bank transfers, prepayments and overpayments, repeating invoices, contact groups, archiving a contact, history and notes, downloading an attachment or a PDF, and the Files, Assets and Projects APIs. Xero's expense claims and receipts endpoints are retired; use bills (ACCPAY) with an attached file.
+Not covered yet: receive and spend money (creating bank transactions), bank transfers, prepayments and overpayments, repeating invoices, contact groups, archiving a contact, history and notes, an invoice as a PDF, and the Files (inbox), Assets and Projects APIs. Xero's expense claims and receipts endpoints are retired; use bills (ACCPAY) with an attached file.
 
 ## Rate limits and retries
 

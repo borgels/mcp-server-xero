@@ -9,6 +9,7 @@ import {
   WRITE_TOOL_ANNOTATIONS,
 } from '../xero/annotations.js';
 import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../xero/audit.js';
+import type { FileType } from '../attachments.js';
 import { readOnlyClient, type UpstreamClient } from '../xero/client.js';
 import { errorText, formatUnknownError, redactDeep, type SecretRedactor } from '../errors.js';
 import { withheldResult } from '../fallbacks.js';
@@ -20,6 +21,7 @@ import {
   checkConnection,
   CREDIT_NOTE_TYPES,
   getAgedReport,
+  getAttachment,
   getBalanceSheet,
   getBankTransaction,
   getContact,
@@ -49,17 +51,23 @@ import {
   listTaxRates,
   listTrackingCategories,
   MANUAL_JOURNAL_STATUSES,
+  openAttachment,
   PAYMENT_STATUSES,
   PAYMENT_TYPES,
   PURCHASE_ORDER_STATUSES,
   QUOTE_STATUSES,
   REPORT_TIMEFRAMES,
+  type AttachmentIds,
+  type OpenedUpstreamFile,
 } from '../xero/resources.js';
 import {
   allocateCreditNote,
   approveCreditNote,
   approveInvoice,
   approvePurchaseOrder,
+  ATTACHMENT_FILE_TYPES,
+  ATTACHMENT_MAX_BASE64,
+  ATTACHMENT_MAX_BYTES,
   ATTACHMENT_TYPES,
   attachFile,
   createContact,
@@ -205,6 +213,19 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
   outputSchema?: Readonly<Record<string, unknown>>;
   /** True when a person should confirm each call outside the chat. No tool here moves money, so none is. */
   requiresConfirmation?: boolean;
+  /**
+   * A tool that puts a file into Xero (src/attachments.ts): `field` is the input field with the file as base64,
+   * `nameField` and `typeField` the fields with its name and MIME type, `maxBytes` the largest file (decoded) and
+   * `types` the types a host may fill in itself. The handler checks the file with decodeFileInput and the same rules.
+   * Published as `file` in the gateway catalog, so a host can fill the field itself.
+   */
+  file?: { field: string; nameField?: string; typeField?: string; maxBytes: number; types: readonly FileType[] };
+  /**
+   * A tool that shows a file as a link (src/attachments.ts): opens the file as a stream when the host's link is
+   * opened (the gateway's openFile). It gets the ids the handler gave the host's `fileLinks` hook, checked with the
+   * tool's own input schema, and runs under the same policy and audit as the tool.
+   */
+  openFile?: (client: UpstreamClient, ids: Record<string, string>) => Promise<OpenedUpstreamFile>;
   /** Cross-field checks the schema shape cannot express. Returns a refusal or undefined. */
   check?: (input: Record<string, unknown>) => string | undefined;
   /**
@@ -1227,8 +1248,14 @@ export const XERO_TOOLS: ToolDefinition[] = [
         .regex(/^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,98}\.[A-Za-z0-9]{1,5}$/, 'a file name with an extension, e.g. receipt.pdf')
         .refine(value => !value.includes('..'), 'without ..')
         .describe('File name with extension, e.g. receipt.pdf.'),
-      contentType: z.enum(Object.keys(ATTACHMENT_TYPES) as [keyof typeof ATTACHMENT_TYPES, ...Array<keyof typeof ATTACHMENT_TYPES>]).describe('The file type.'),
-      contentBase64: z.string().min(4).max(14_000_000).describe('The file, base64-encoded.'),
+      contentType: z
+        .enum(Object.keys(ATTACHMENT_TYPES) as [keyof typeof ATTACHMENT_TYPES, ...Array<keyof typeof ATTACHMENT_TYPES>])
+        .describe('The file type. A PDF or an image must be the type its content is.'),
+      contentBase64: z
+        .string()
+        .min(4)
+        .max(ATTACHMENT_MAX_BASE64)
+        .describe('The file, base64-encoded (standard alphabet, padded, no line breaks or data: prefix).'),
       includeOnline: z.boolean().optional().describe('Invoices and credit notes: show the file with the online invoice.'),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
@@ -1236,7 +1263,25 @@ export const XERO_TOOLS: ToolDefinition[] = [
     summary: 'Attached file.',
     upstream: [{ access: 'write', method: 'PUT', path: `${API}/{recordType}/{recordId}/Attachments/{fileName}` }],
     change: change('attach', 'attachment', { recordType: 'kind', recordId: 'guid', contentType: 'kind' }),
+    file: { field: 'contentBase64', nameField: 'fileName', typeField: 'contentType', maxBytes: ATTACHMENT_MAX_BYTES, types: ATTACHMENT_FILE_TYPES },
     handler: async (client, input) => attachFile(client, input),
+  }),
+  defineTool({
+    name: 'xero_get_attachment',
+    title: 'Open attachment (Xero)',
+    description:
+      'One file attached to an invoice, credit note, bank transaction, contact, manual journal, quote or purchase order, as a link the person can open for a while (attachmentId from list_attachments), with its name, type and size. A small JPEG or PNG is also shown. The file itself is never in the answer. Only where the host gives file links.',
+    inputShape: {
+      recordType: z.enum(ATTACHABLE).describe('The kind of record.'),
+      recordId: guid('The record.'),
+      attachmentId: guid('The attachment (AttachmentID from list_attachments).'),
+    },
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Made a link to the attachment.',
+    upstream: [READ_BACK('/{recordType}/{recordId}/Attachments'), READ_BACK('/{recordType}/{recordId}/Attachments/{attachmentId}')],
+    handler: async (client, input) => getAttachment(client, input),
+    openFile: async (client, ids) => openAttachment(client, ids as unknown as AttachmentIds),
   }),
 
   // -------------------------------------------------------------------------
@@ -1509,6 +1554,7 @@ export async function executeTool(
   client: RedactingClient,
   input: Record<string, unknown>,
   context?: CallContext,
+  run?: (client: UpstreamClient, input: Record<string, unknown>) => Promise<unknown>,
 ): Promise<unknown> {
   const { requestId, caller } = normaliseCallContext(context);
   const target = auditTarget(input);
@@ -1532,7 +1578,8 @@ export async function executeTool(
 
   try {
     const handlerClient = tool.annotations.readOnlyHint ? readOnlyClient(client, tool.name) : client;
-    const result = await tool.handler(handlerClient, input as never);
+    // `run` instead of the handler: the same call under the same policy and audit (the gateway's openFile).
+    const result = run ? await run(handlerClient, input) : await tool.handler(handlerClient, input as never);
     await writeAuditEvent({
       requestId,
       tool: tool.name,
