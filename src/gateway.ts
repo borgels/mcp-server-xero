@@ -1,4 +1,17 @@
 import { z } from 'zod/v4';
+import {
+  FILE_LINK_REFUSED,
+  fileLinkIdsInForm,
+  imagesOf,
+  isFileType,
+  safeContentType,
+  safeFileName,
+  type FileLinkRequest,
+  type FileLinkResult,
+  type FileLinks,
+  type FileType,
+  type InlineImage,
+} from './attachments.js';
 import { UNTRUSTED_CONTENT_NOTE } from './xero/annotations.js';
 import { basicCredentials, XeroClient, type XeroClientOptions } from './xero/client.js';
 import { isTenantId } from './xero/values.js';
@@ -7,8 +20,10 @@ import {
   resolveInstancePolicy,
   runInCallScope,
   TOOL_PREFIX,
+  type CallFileLinks,
   type InstancePolicy,
 } from './xero/policy.js';
+import type { OpenedUpstreamFile } from './xero/resources.js';
 import { ConfigError } from './config-env.js';
 import { vendorMessageInForm } from './vendor-message.js';
 import {
@@ -71,6 +86,30 @@ import {
  */
 
 export type { AuditSink, InstancePolicy } from './xero/policy.js';
+export {
+  decodeFileInput,
+  FILE_LINK_ID,
+  FILE_LINK_REFUSED,
+  FILE_LINKS_UNAVAILABLE,
+  FILE_TYPES,
+  fileLinkIdsInForm,
+  fileReference,
+  MAX_FILE_LINK_IDS,
+  MAX_INLINE_IMAGE_BYTES,
+  safeContentType,
+  safeFileName,
+  sniffFileType,
+} from './attachments.js';
+export type {
+  DecodedFile as GatewayDecodedFile,
+  FileInput as GatewayFileInput,
+  FileLinkRequest,
+  FileLinkResult,
+  FileLinks,
+  FileReference as GatewayFileReference,
+  FileRules as GatewayFileRules,
+  FileType as GatewayFileType,
+} from './attachments.js';
 export type {
   XeroChangeAction,
   XeroChangeRecord,
@@ -82,6 +121,26 @@ export type {
 export type GatewayRiskLevel = 'read' | 'write' | 'destructive';
 export type GatewayJsonValue = string | number | boolean | null | GatewayJsonValue[] | { [key: string]: GatewayJsonValue };
 export type GatewayJsonObject = { [key: string]: GatewayJsonValue };
+
+/**
+ * A tool that puts a file into Xero (src/attachments.ts). `field` is the input field that takes the file as base64,
+ * `nameField` and `typeField` the fields for its name and MIME type, each a string in the input schema. `maxBytes` is
+ * the largest file, decoded, and `types` the types a host may fill in itself by short name (keys of FILE_TYPES). The
+ * tool also takes text, CSV, xlsx and docx from the AI. The server checks the file again (decodeFileInput).
+ */
+export interface GatewayFileField {
+  readonly field: string;
+  readonly nameField?: string;
+  readonly typeField?: string;
+  readonly maxBytes: number;
+  readonly types: readonly FileType[];
+}
+
+/** An image in an answer (`shown`): base64 JPEG or PNG of at most MAX_INLINE_IMAGE_BYTES, passed on as it is. */
+export type GatewayImageContent = InlineImage;
+
+/** The tools that show a file as a link, and so the tools openFile opens files for. */
+export const FILE_LINK_TOOLS: readonly string[] = Object.freeze(['get_attachment']);
 
 export interface GatewayToolDefinition {
   name: string;
@@ -96,6 +155,8 @@ export interface GatewayToolDefinition {
    * `structuredContent` in this form.
    */
   outputSchema?: GatewayJsonObject;
+  /** Present on a tool that puts a file into Xero only (see GatewayFileField). */
+  file?: GatewayFileField;
 }
 
 /**
@@ -116,7 +177,26 @@ export interface GatewayToolResult {
   isError?: boolean;
   /** On an error result from the upstream API only: its HTTP status, request id and, for 400/422, the vendor's message (see GatewayFailure). */
   failure?: GatewayFailure;
+  /**
+   * A small image the answer shows (a JPEG or PNG attachment of at most MAX_INLINE_IMAGE_BYTES, from get_attachment),
+   * in MCP content form, for the host to put after `content` in the answer it passes on. Absent on other answers and
+   * on errors. Image data is never redacted or changed: an image whose bytes hold a whole secret is left out.
+   */
+  shown?: GatewayImageContent[];
 }
+
+/**
+ * An opened file, or the error result that stopped it. `body` streams the bytes from Xero as they arrive (nothing is
+ * buffered); it errors with a fixed text of ours when Xero stops sending or the bytes hold a secret of the instance.
+ * `fileName` is Xero's current name of the file, made safe for a download (no path, no control characters).
+ */
+export type GatewayOpenedFile =
+  | { ok: true; body: ReadableStream<Uint8Array>; fileName: string; contentType: string; sizeBytes?: number }
+  | { ok: false; result: GatewayToolResult };
+
+/** The ids of a file could not be passed to the host. Fixed texts: they never repeat the ids. */
+const FILE_LINK_IDS_REFUSED = 'The file cannot be linked: its ids are not short, plain values.';
+const FILE_LINK_KEY_REFUSED = 'The file cannot be linked: its details match a key of this connection.';
 
 export type GatewayCallContext = CallContext;
 
@@ -142,6 +222,8 @@ export interface GatewayToolCatalogEntry {
   readonly inputSchema: { readonly [key: string]: GatewayReadonlyJsonValue };
   /** The fixed form of the tool's answer, when it has one (see GatewayToolDefinition.outputSchema). */
   readonly outputSchema?: { readonly [key: string]: GatewayReadonlyJsonValue };
+  /** Present on a tool that puts a file into Xero only (see GatewayFileField). */
+  readonly file?: GatewayFileField;
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
    * True when the tool can read more than its name says (anything in the
@@ -185,6 +267,13 @@ export interface XeroGatewayOptions
    * serving several tenants should always pass it.
    */
   policy?: InstancePolicy;
+  /**
+   * Short-lived file links (src/attachments.ts). A tool that shows a file (get_attachment) calls it with the tool's
+   * gateway name, the file's ids (recordType, recordId, attachmentId) and its name, type and size, and answers with the
+   * host's https link and its expiry instead of the bytes. When the link is opened, the host streams the file with
+   * `openFile` and the same tool and ids. Without a hook such a tool is refused (FILE_LINKS_UNAVAILABLE).
+   */
+  fileLinks?: FileLinks;
 }
 
 /**
@@ -216,6 +305,31 @@ function toGatewayDefinition(tool: ToolDefinition): GatewayToolDefinition {
     enabledByDefault: tool.annotations.readOnlyHint,
     inputSchema: toGatewayJsonSchema(tool),
     ...(tool.outputSchema ? { outputSchema: structuredClone(tool.outputSchema) as GatewayJsonObject } : {}),
+    ...(tool.file ? { file: gatewayFile(tool) } : {}),
+  };
+}
+
+function gatewayFile(tool: ToolDefinition): GatewayFileField {
+  const file = tool.file as NonNullable<ToolDefinition['file']>;
+  if (!Number.isSafeInteger(file.maxBytes) || file.maxBytes < 1) {
+    throw new Error(`${tool.name}: file.maxBytes must be a positive whole number of bytes.`);
+  }
+  if (file.types.length === 0 || !file.types.every(isFileType)) {
+    throw new Error(`${tool.name}: file.types must name at least one type of FILE_TYPES.`);
+  }
+  // Every field the mark names is a string in the input schema.
+  const properties = (toGatewayJsonSchema(tool).properties ?? {}) as Record<string, { type?: unknown }>;
+  for (const field of [file.field, file.nameField, file.typeField]) {
+    if (field !== undefined && properties[field]?.type !== 'string') {
+      throw new Error(`${tool.name}: the file field ${field} must be a string in the input schema.`);
+    }
+  }
+  return {
+    field: file.field,
+    ...(file.nameField === undefined ? {} : { nameField: file.nameField }),
+    ...(file.typeField === undefined ? {} : { typeField: file.typeField }),
+    maxBytes: file.maxBytes,
+    types: [...file.types],
   };
 }
 
@@ -459,7 +573,7 @@ function addKeyMaterial(redactor: SecretRedactor, key: string | Uint8Array): voi
 }
 
 function buildGateway(options: XeroGatewayOptions, credentials: XeroCredentials) {
-  const { policy: hostPolicy, tenantId: _t, clientId: _c, clientSecret: _s, refreshToken: _r, ...clientOptions } = options;
+  const { policy: hostPolicy, fileLinks: hostLinks, tenantId: _t, clientId: _c, clientSecret: _s, refreshToken: _r, ...clientOptions } = options;
   const policy =
     hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, XERO_TOOLS.map(tool => tool.name));
   if (policy === undefined) {
@@ -479,7 +593,40 @@ function buildGateway(options: XeroGatewayOptions, credentials: XeroCredentials)
   if (policy?.pseudonymKey !== undefined) addKeyMaterial(redactor, policy.pseudonymKey);
   // Every call in a scope of its own, with or without a host policy: a call made from inside another
   // instance's call (its audit sink or its fetch) never runs under that instance's policy, sink or redactor.
-  const underPolicy = <T>(work: () => T): T => runInCallScope(policy ? { policy, redactor } : { redactor }, work);
+  const underPolicy = <T>(work: () => T, fileLinks?: CallFileLinks): T =>
+    runInCallScope({ ...(policy ? { policy } : {}), redactor, ...(fileLinks ? { fileLinks } : {}) }, work);
+
+  /**
+   * The host's fileLinks for one call of `toolName`: the request gets the tool's gateway name, the ids are checked
+   * (1 to 8 short, plain values) and the name made safe, and a request that holds a whole secret is never sent. The
+   * host's answer is reduced to its url and expiry; an error from the host becomes our fixed text.
+   */
+  const fileLinksFor = (toolName: unknown): CallFileLinks | undefined => {
+    const host = typeof hostLinks === 'function' ? hostLinks : undefined;
+    if (!host) return undefined;
+    const tool = typeof toolName === 'string' ? stripPrefix(toolName.trim()) : '';
+    return async file => {
+      const ids = fileLinkIdsInForm(file?.ids);
+      if (!ids) throw new Error(FILE_LINK_IDS_REFUSED);
+      const size = file.sizeBytes;
+      const request: FileLinkRequest = {
+        tool,
+        ids,
+        fileName: safeFileName(file.fileName),
+        contentType: safeContentType(file.contentType),
+        ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+      };
+      if (leaksSecret(request, redactor)) throw new Error(FILE_LINK_KEY_REFUSED);
+      let link: FileLinkResult;
+      try {
+        link = await host({ ...request, ids: { ...ids } });
+      } catch {
+        throw new Error(FILE_LINK_REFUSED);
+      }
+      if (!link || typeof link.url !== 'string' || typeof link.expiresAt !== 'string') throw new Error(FILE_LINK_REFUSED);
+      return { url: link.url, expiresAt: link.expiresAt };
+    };
+  };
 
   return {
     /**
@@ -498,23 +645,86 @@ function buildGateway(options: XeroGatewayOptions, credentials: XeroCredentials)
       // Only a whole secret (as it is, URL-encoded or JSON-escaped) is matched here, never a piece of one: the
       // system's data is passed on as it came, and a text that only shares some characters with the key is ordinary
       // data. Pieces are redacted in audit records only (SecretRedactor.forRecords).
-      return underPolicy(() =>
-        runCall(toolName, input, context).then(
-          // A second pass covers what the first one inserted (the depth placeholder). Then the sink check, as the very
-          // last step: a result that still holds the whole key anywhere, outer fields included, is withheld whole.
-          result => {
-            // The data also goes into the text, built from this final, redacted copy, so the sink check covers it.
-            const final = withDataInText(
-              withFailureInForm(
-                JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
-              ),
-            );
-            return leaksSecret(final, redactor) ? withheldResult() : final;
-          },
-        ),
+      return underPolicy(
+        () =>
+          runCall(toolName, input, context).then(
+            // A second pass covers what the first one inserted (the depth placeholder). Then the sink check, as the very
+            // last step: a result that still holds the whole key anywhere, outer fields included, is withheld whole.
+            result => {
+              // Images are set aside before redaction and put back unchanged afterwards (src/attachments.ts): their
+              // bytes are checked for a secret on their own. Everything else is redacted and checked as before.
+              const { shown, ...textOnly } = result;
+              // The data also goes into the text, built from this final, redacted copy, so the sink check covers it.
+              const final = withDataInText(
+                withFailureInForm(
+                  JSON.parse(JSON.stringify(redactDeep(redactDeep(textOnly, redactor), redactor))) as GatewayToolResult,
+                ),
+              );
+              if (leaksSecret(final, redactor)) return withheldResult();
+              const images = final.isError ? [] : imagesWithoutKey(shown, redactor);
+              return images.length > 0 ? { ...final, shown: images } : final;
+            },
+          ),
+        fileLinksFor(toolName),
       );
     },
+    /**
+     * Open a file as a stream, for a link made through `fileLinks`: the tool and the ids the host got in its hook.
+     * Checked and audited as a call of that tool with the ids as its input: the tool must be enabled on the instance
+     * and the ids must pass its input schema. The metadata is read again, so the name is Xero's current one. An error
+     * result is redacted and in the same form as callTool's.
+     */
+    openFile(toolName: string, ids: Record<string, string>, context?: GatewayCallContext): Promise<GatewayOpenedFile> {
+      return underPolicy(() => openFileCall(toolName, ids, context));
+    },
   };
+
+  /** An error result of openFile in final form: redacted, its metadata in form, and the sink check last. */
+  function refusedFile(result: GatewayToolResult): { ok: false; result: GatewayToolResult } {
+    const final = withFailureInForm(
+      JSON.parse(JSON.stringify(redactDeep(redactDeep(result, redactor), redactor))) as GatewayToolResult,
+    );
+    return { ok: false, result: leaksSecret(final, redactor) ? withheldResult() : final };
+  }
+
+  async function openFileCall(
+    toolName: string,
+    ids: Record<string, string>,
+    context: GatewayCallContext | undefined,
+  ): Promise<GatewayOpenedFile> {
+    try {
+      const name = typeof toolName === 'string' ? toolName.trim() : '';
+      const tool = name ? findTool(`${TOOL_PREFIX}${stripPrefix(name)}`) : undefined;
+      const opener = tool?.openFile;
+      if (!tool || !opener) {
+        await auditRejectedCall(String(toolName), ids, tool ? 'invalid_input' : 'unknown_tool', context);
+        return refusedFile(errorResult('openFile: the tool does not show files.'));
+      }
+      const checked = fileLinkIdsInForm(ids);
+      const parsed = checked ? tool.inputSchema.safeParse(checked) : undefined;
+      if (!parsed?.success) {
+        await auditRejectedCall(tool.name, ids, 'invalid_input', context);
+        return refusedFile(errorResult('Invalid input for openFile: the ids the tool gave to fileLinks are required.'));
+      }
+      const opened = (await executeTool(tool, client, parsed.data as Record<string, unknown>, context ?? undefined, (c, input) =>
+        opener(c, input as Record<string, string>),
+      )) as OpenedUpstreamFile;
+      // The name and type go to the person's browser as headers: one that holds a whole secret is replaced by a fixed
+      // value built from nothing. The bytes are checked as they stream (the client's openStream).
+      const fileName = safeFileName(opened.fileName);
+      const contentType = safeContentType(opened.contentType);
+      const size = opened.sizeBytes;
+      return {
+        ok: true,
+        body: opened.body,
+        fileName: leaksSecret(fileName, redactor) ? safeFileName('') : fileName,
+        contentType: leaksSecret(contentType, redactor) ? 'application/octet-stream' : contentType,
+        ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { sizeBytes: size } : {}),
+      };
+    } catch (error) {
+      return refusedFile(errorResult(errorText(error, redactor), failureMetadata(error)));
+    }
+  }
 
   async function runCall(
     toolName: string,
@@ -539,11 +749,28 @@ function buildGateway(options: XeroGatewayOptions, credentials: XeroCredentials)
 
       const data = await executeTool(tool, client, parsed.data as Record<string, unknown>, context ?? undefined);
       const text = tool.returnsUpstreamContent ? `${tool.summary} ${UNTRUSTED_CONTENT_NOTE}` : tool.summary;
-      return jsonResult(text, data);
+      const images = imagesOf(data);
+      return images ? { ...jsonResult(text, data), shown: [...images] } : jsonResult(text, data);
     } catch (error) {
       return errorResult(errorText(error, redactor), failureMetadata(error), error instanceof XeroHttpError ? { error: xeroErrorDetail(error) } : undefined);
     }
   }
+}
+
+/**
+ * The images of an answer that may leave: JPEG or PNG blocks in form, copied, and none whose bytes (or base64) hold a
+ * whole secret in any of its forms. The secrets are printable ASCII, so they are looked for in the bytes as Latin-1 text.
+ */
+function imagesWithoutKey(shown: GatewayToolResult['shown'], redactor: Redactor): GatewayImageContent[] {
+  if (!Array.isArray(shown)) return [];
+  const images: GatewayImageContent[] = [];
+  for (const block of shown) {
+    if (!block || block.type !== 'image' || typeof block.data !== 'string') continue;
+    if (block.mimeType !== 'image/jpeg' && block.mimeType !== 'image/png') continue;
+    if (redactor.matches(block.data) || redactor.matches(Buffer.from(block.data, 'base64').toString('latin1'))) continue;
+    images.push({ type: 'image', data: block.data, mimeType: block.mimeType });
+  }
+  return images;
 }
 
 /** One gateway instance, as returned by createXeroGateway. */

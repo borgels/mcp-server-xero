@@ -1,4 +1,5 @@
-import type { UpstreamClient } from './client.js';
+import { decodeFileInput, type FileType } from '../attachments.js';
+import { MAX_UPLOAD_BYTES, type UpstreamClient } from './client.js';
 import { api, oneRecord, records, recordPath, UnexpectedAnswerError, type Attachable, type Json } from './resources.js';
 import { encodePathParam } from '../path-params.js';
 
@@ -663,7 +664,7 @@ export async function deleteManualJournalDraft(client: UpstreamClient, input: { 
 // ---------------------------------------------------------------------------
 // Attachments
 
-/** The file types a file may be attached as, by Xero's list of accepted types. */
+/** The file types a file may be attached as, by Xero's list of accepted types, with the extensions each takes. */
 export const ATTACHMENT_TYPES = {
   'application/pdf': ['pdf'],
   'image/png': ['png'],
@@ -678,24 +679,76 @@ export const ATTACHMENT_TYPES = {
 
 export type AttachmentType = keyof typeof ATTACHMENT_TYPES;
 
-/** Standard base64 (with padding), decoded strictly: anything that does not encode back to the same text is refused. */
-export function decodeBase64(value: string): Uint8Array | undefined {
-  const text = value.replace(/\s+/g, '');
-  if (text.length === 0 || text.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(text)) return undefined;
-  const bytes = Buffer.from(text, 'base64');
-  return bytes.toString('base64') === text ? new Uint8Array(bytes) : undefined;
+/** The largest file attached, in bytes (Xero takes up to 25 MB; https://developer.xero.com/documentation/api/accounting/attachments). */
+export const ATTACHMENT_MAX_BYTES = MAX_UPLOAD_BYTES;
+/** The longest base64 text of a file within ATTACHMENT_MAX_BYTES. */
+export const ATTACHMENT_MAX_BASE64 = Math.ceil(ATTACHMENT_MAX_BYTES / 3) * 4;
+/**
+ * The types the shared attachments code reads from a file's first bytes, of those Xero takes: what a host may fill
+ * into xero_attach_file itself (the `file` mark). The AI may also attach text, CSV, xlsx and docx.
+ */
+export const ATTACHMENT_FILE_TYPES: readonly FileType[] = Object.freeze(['pdf', 'jpeg', 'png', 'gif', 'tiff'] as FileType[]);
+
+/** decodeFileInput's refusal for a type outside ATTACHMENT_FILE_TYPES: the base64 and the size have then passed. */
+const OTHER_TYPE = `The file is not one of the accepted types: ${ATTACHMENT_FILE_TYPES.join(', ')}.`;
+/** Types the shared code cannot read from the bytes, by what they must start with or hold. */
+const ZIP_TYPES: ReadonlySet<string> = new Set([
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+]);
+const TEXT_TYPES: ReadonlySet<string> = new Set(['text/plain', 'text/csv']);
+
+/** Whether the bytes are an Office Open XML file (a zip: `PK\x03\x04`). */
+function isZip(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+}
+
+/** Whether the bytes are text: UTF-8 without NUL characters. */
+function isText(bytes: Uint8Array): boolean {
+  if (bytes.includes(0)) return false;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Check a file for xero_attach_file with the shared decodeFileInput: strict base64, the size from its length before
+ * anything is decoded (at most ATTACHMENT_MAX_BYTES), and the type of a PDF or an image read from its first bytes,
+ * which must be the given contentType. Text, CSV, xlsx and docx, which the shared code does not read, are taken once
+ * the base64 and the size have passed and the bytes fit the given type (UTF-8 text, or a zip). The messages are our
+ * own and repeat nothing of the input.
+ */
+export function checkAttachment(input: { fileName: string; contentType: AttachmentType; contentBase64: string }): Uint8Array {
+  const extension = input.fileName.split('.').pop()?.toLowerCase() ?? '';
+  if (!(ATTACHMENT_TYPES[input.contentType] as readonly string[]).includes(extension)) {
+    throw new Error('The file name must end in an extension that matches contentType. Nothing was sent.');
+  }
+  // The given type is checked here, not by decodeFileInput, so a type it cannot read can still be taken.
+  const decoded = decodeFileInput(
+    { fileName: input.fileName, contentBase64: input.contentBase64 },
+    { maxBytes: ATTACHMENT_MAX_BYTES, types: ATTACHMENT_FILE_TYPES },
+  );
+  if (decoded.ok) {
+    if (decoded.contentType !== input.contentType) {
+      throw new Error('The given contentType does not match the file. Nothing was sent.');
+    }
+    return decoded.bytes;
+  }
+  // Only the type check comes after the base64 and size checks, so a file refused for its type has passed them.
+  if (decoded.message !== OTHER_TYPE) throw new Error(`${decoded.message} Nothing was sent.`);
+  const bytes = new Uint8Array(Buffer.from(input.contentBase64, 'base64'));
+  if (ZIP_TYPES.has(input.contentType) ? isZip(bytes) : TEXT_TYPES.has(input.contentType) && isText(bytes)) return bytes;
+  throw new Error('The given contentType does not match the file. Nothing was sent.');
 }
 
 export async function attachFile(
   client: UpstreamClient,
   input: { recordType: Attachable; recordId: string; fileName: string; contentType: AttachmentType; contentBase64: string; includeOnline?: boolean },
 ): Promise<Json> {
-  const bytes = decodeBase64(input.contentBase64);
-  if (!bytes) throw new Error('contentBase64 is not valid base64. Nothing was sent.');
-  const extension = input.fileName.split('.').pop()?.toLowerCase() ?? '';
-  if (!(ATTACHMENT_TYPES[input.contentType] as readonly string[]).includes(extension)) {
-    throw new Error('The file name must end in an extension that matches contentType. Nothing was sent.');
-  }
+  const bytes = checkAttachment(input);
   const path = recordPath(input.recordType, input.recordId, 'recordId', `/Attachments/${encodePathParam(input.fileName, 'fileName')}`);
   const online = input.includeOnline && (input.recordType === 'Invoices' || input.recordType === 'CreditNotes') ? { IncludeOnline: true } : undefined;
   const answer = await client.putBytes(path, bytes, input.contentType, online);

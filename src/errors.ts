@@ -190,6 +190,11 @@ export class SecretRedactor implements Redactor {
     return this.secrets.has(value);
   }
 
+  /** The length of the longest secret, in any of its forms (0 when there is none): how far back a stream check looks. */
+  longestSecretLength(): number {
+    return this.ordered[0]?.length ?? 0;
+  }
+
   /** Whether the text contains one of the secrets whole, in any of its forms. */
   matches(text: string): boolean {
     for (const secret of this.ordered) {

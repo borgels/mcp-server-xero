@@ -314,6 +314,7 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
   post_manual_journal: { manualJournalId: g(11) },
   delete_manual_journal_draft: { manualJournalId: g(11) },
   list_attachments: { recordType: 'Invoices', recordId: g(3) },
+  get_attachment: { recordType: 'Invoices', recordId: g(3), attachmentId: g(30) },
   attach_file: { recordType: 'Invoices', recordId: g(3), fileName: 'kvittering.pdf', contentType: 'application/pdf', contentBase64: 'JVBERi0xLjQK' },
   get_balance_sheet: { date: '2026-10-31' },
   get_profit_and_loss: { from: '2026-01-01', to: '2026-10-31' },
@@ -432,7 +433,9 @@ describe('tool catalog', () => {
       const input = SAMPLE_INPUTS[entry.name];
       expect(input, `sample input for ${entry.name}`).toBeDefined();
       const fetchImpl = vi.fn(catalogFetch);
-      const gw = testGateway({ accessToken: KEY_A, fetchImpl });
+      // A host with file links, so a tool that shows a file runs to its end.
+      const fileLinks = async () => ({ url: 'https://host.test/f/abc', expiresAt: '2026-12-18T12:15:00Z' });
+      const gw = testGateway({ accessToken: KEY_A, fetchImpl, fileLinks });
       const result = await gw.callTool(entry.name, input!);
       expect(result.isError, texts(result).join(' ')).toBeUndefined();
 

@@ -12,6 +12,7 @@ import {
   UpstreamRedirectError,
   xeroErrorReasons,
 } from '../errors.js';
+import { safeContentType } from '../attachments.js';
 import { carriesVendorMessage, vendorMessageFrom } from '../vendor-message.js';
 import { USER_AGENT } from '../version.js';
 import { isTenantId } from './values.js';
@@ -259,7 +260,21 @@ export interface UpstreamClient {
   put<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
   /** PUT a file as the raw body (an attachment). */
   putBytes<T>(path: string, bytes: Uint8Array, contentType: string, query?: Record<string, QueryValue>): Promise<T>;
+  /** GET a file (an attachment's content) as a stream; see XeroClient.openStream. */
+  openStream(path: string, accept?: string): Promise<UpstreamStream>;
 }
+
+/** A file from the API: the body as it arrives, its type and, when the API said, its size. */
+export interface UpstreamStream {
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+  sizeBytes?: number;
+}
+
+/** The stream stops with this text when the bytes hold a whole secret of the instance (in any of its forms). */
+export const STREAM_KEY_REFUSED = 'The file was stopped: its content matches a key of this connection.';
+/** The stream stops with this text when Xero stops sending or the connection fails. */
+export const STREAM_FAILED = 'The file could not be read to the end from Xero.';
 
 /**
  * A view of the client that only allows GET. A read-only tool that needs a
@@ -276,6 +291,7 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
     post: refuse('POST'),
     put: refuse('PUT'),
     putBytes: refuse('PUT'),
+    openStream: (path, accept) => client.openStream(path, accept),
   };
 }
 
@@ -384,6 +400,79 @@ export class XeroClient implements UpstreamClient {
   async putBytes<T>(path: string, bytes: Uint8Array, contentType: string, query?: Record<string, QueryValue>): Promise<T> {
     if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new Error(`Refused: a file sent to Xero may be at most ${MAX_UPLOAD_BYTES} bytes.`);
     return this.request<T>('PUT', this.buildUrl(path, query), { bytes, contentType });
+  }
+
+  /**
+   * GET a file as a stream: an attachment's content, with `accept` as the Accept header (Xero answers with the file
+   * when it names the file's type). The access token is renewed once on a 401, as for any read; redirects are never
+   * followed; the call counts against the calls a minute. Nothing is read ahead or kept: the body is passed on as it
+   * arrives and stops with STREAM_KEY_REFUSED when the bytes hold a whole secret of the instance (any of its forms),
+   * or STREAM_FAILED when Xero stops sending. A file that only shares some bytes with a secret is passed on as it came.
+   */
+  async openStream(path: string, accept = '*/*'): Promise<UpstreamStream> {
+    if (!this.tenantId) throw new Error('Missing or invalid XERO_TENANT_ID. Set it in the MCP server environment.');
+    const url = this.buildUrl(path);
+    // The file's type as `type/subtype` only, or any type.
+    const acceptHeader = accept === '*/*' ? '*/*' : safeContentType(accept);
+    for (let attempt = 1; ; attempt += 1) {
+      const token = await this.accessToken();
+      await this.takeRateSlot();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      const release = await this.semaphore.acquire();
+      let response: Response;
+      try {
+        response = await this.fetchImpl(url, {
+          method: 'GET',
+          headers: {
+            Accept: acceptHeader,
+            'User-Agent': USER_AGENT,
+            [API_KEY_HEADER]: `Bearer ${token}`,
+            [TENANT_HEADER]: this.tenantId,
+          },
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } catch (error) {
+        throw this.transportError('GET', url, error);
+      } finally {
+        clearTimeout(timer);
+        release();
+      }
+      if (isRedirect(response.status)) {
+        await discardBody(response);
+        throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, 'GET', url)), {
+          status: response.status,
+          requestId: requestIdFrom(response.headers),
+        });
+      }
+      if (response.status === 401 && attempt === 1) {
+        await discardBody(response);
+        this.dropAccessToken(token);
+        continue;
+      }
+      if (!response.ok) {
+        // The body of a refused file request is never read.
+        await discardBody(response);
+        throw new XeroHttpError({
+          status: response.status,
+          url: describeUrl(url),
+          retryAfter: response.headers.get('retry-after') ?? undefined,
+          requestId: requestIdFrom(response.headers),
+          rateLimitProblem: response.headers.get('x-rate-limit-problem'),
+          limitsRemaining: limitsRemainingFrom(response.headers),
+        });
+      }
+      const declaredText = response.headers.get('content-length');
+      const declared = declaredText === null ? Number.NaN : Number(declaredText);
+      // Xero's type as `type/subtype` only: no parameters or other text goes on to a person's browser.
+      const contentType = safeContentType(response.headers.get('content-type'));
+      return {
+        body: guardedBody(response, controller, this.timeoutMs, this.redactor),
+        contentType: this.redactor.matches(contentType) ? 'application/octet-stream' : contentType,
+        ...(Number.isSafeInteger(declared) && declared >= 0 ? { sizeBytes: declared } : {}),
+      };
+    }
   }
 
   /** A query value that is a list is sent as one comma-separated value, as Xero takes lists (Statuses, IDs, ContactIDs). */
@@ -838,6 +927,65 @@ async function readErrorReasons(response: Response, redactor: SecretRedactor): P
     await discardBody(response);
     return [];
   }
+}
+
+/**
+ * The body of a file as a stream that checks every chunk, with the end of the one before it, for a whole secret of the
+ * instance (as Latin-1 text, so any byte sequence is text), and stops when Xero sends nothing for `timeoutMs`.
+ * Cancelling it cancels the request.
+ */
+function guardedBody(
+  response: Response,
+  controller: AbortController,
+  timeoutMs: number,
+  redactor: SecretRedactor,
+): ReadableStream<Uint8Array> {
+  const reader = response.body?.getReader();
+  let tail = '';
+  const stop = (out: { error(reason?: unknown): void }, text: string) => {
+    controller.abort();
+    reader?.cancel().catch(() => undefined);
+    out.error(new Error(text));
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(out) {
+      if (!reader) {
+        out.close();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(STREAM_FAILED)), timeoutMs);
+          }),
+        ]);
+        if (next.done) {
+          out.close();
+          return;
+        }
+        const chunk = next.value;
+        const text = tail + Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString('latin1');
+        if (redactor.matches(text)) {
+          stop(out, STREAM_KEY_REFUSED);
+          return;
+        }
+        // Read again for every chunk: an access token renewed while the file streams is longer or shorter.
+        const lookBack = redactor.longestSecretLength();
+        tail = lookBack > 0 ? text.slice(-lookBack) : '';
+        out.enqueue(chunk);
+      } catch {
+        stop(out, STREAM_FAILED);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    cancel() {
+      controller.abort();
+      return reader?.cancel().catch(() => undefined);
+    },
+  });
 }
 
 async function discardBody(response: Response): Promise<void> {

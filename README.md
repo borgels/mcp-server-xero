@@ -45,17 +45,17 @@ Uses `xero_get_profit_and_loss`.
 | Sales | Invoices, credit notes and quotes: read, draft, change, approve, e-mail an invoice, delete a draft |
 | Purchases | Bills and purchase orders: read, create, change, approve, delete a draft |
 | Payments and bank | Read payments and bank transactions; register a payment in the accounts; use a credit note against an invoice |
-| Bookkeeping | Chart of accounts, tax rates and tracking categories (read); manual journals; attach files |
+| Bookkeeping | Chart of accounts, tax rates and tracking categories (read); manual journals; attach files and open them as a link |
 | Reports | Balance sheet, profit and loss, trial balance, aged receivables and payables, overdue invoices per customer |
 
 Every tool, with what it checks and what is not covered yet, is in [docs/tools.md](docs/tools.md).
 
 ## Quick start
 
-Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](docs/configuration.md#access-to-xero)). The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-xero/releases) (replace `0.4.0` with the version you want):
+Requires Node.js 22 or later, a Xero app and a connected organization (see [Access to Xero](docs/configuration.md#access-to-xero)). The package is not on npm; install it from the tarball attached to a [GitHub release](https://github.com/borgels/mcp-server-xero/releases) (replace `0.5.0` with the version you want):
 
 ```bash
-npm install -g https://github.com/borgels/mcp-server-xero/releases/download/v0.4.0/mcp-server-xero-0.4.0.tgz
+npm install -g https://github.com/borgels/mcp-server-xero/releases/download/v0.5.0/mcp-server-xero-0.5.0.tgz
 ```
 
 This puts the `mcp-server-xero` command (the stdio server) on your PATH. Or build from source:

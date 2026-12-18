@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.0
+
+- Attachments in and out the same way as in the other servers (`src/attachments.ts` and
+  `test/attachments.test.ts`, shared with the template, v0.10.1).
+- New tool `xero_get_attachment` (read): one attachment of an invoice, credit note, bank transaction, contact,
+  manual journal, quote or purchase order (`attachmentId` from `xero_list_attachments`) as a short-lived link from
+  the host, with its name, type and size: `{ attachment: { fileName, contentType, sizeBytes?, url, expiresAt } }`.
+  The bytes are never in the answer. A JPEG or PNG of at most 100 KB is also shown as an MCP image (`shown` on the
+  gateway result). The host gives the links with the new gateway option `fileLinks` (ids: `recordType`, `recordId`,
+  `attachmentId`); without it, and on the MCP server, the tool is refused (`FILE_LINKS_UNAVAILABLE`) before
+  anything is sent.
+- New gateway method `openFile(tool, ids, context?)`: the file behind a link, streamed from Xero
+  (`GET .../Attachments/{AttachmentID}`, with the file's type as `Accept`), checked and audited as a call of
+  `get_attachment` with the ids as its input; the name and type are read again. Redirects are not followed, the
+  access token is renewed once on a 401, and the stream stops with our own text when the bytes hold a whole secret
+  of the instance or Xero stops sending. A type a browser would run or render as a page (HTML, script, SVG, XML)
+  is given on as `application/octet-stream`. Nothing is kept. `FILE_LINK_TOOLS` names the tools openFile opens
+  files for.
+- `xero_attach_file` checks the file with the shared `decodeFileInput`: strict base64 (base64 with line breaks,
+  white space or a `data:` prefix is now refused), the size from its length before anything is decoded (at most
+  10 MB; `contentBase64` has a `maxLength` to match), and the type of a PDF, JPEG, PNG, GIF or TIFF read from its
+  first bytes, which must be the given `contentType`. Text, CSV, xlsx and docx are still taken: once the base64 and
+  the size have passed, text must be UTF-8 without NUL characters and xlsx/docx a zip. The field names are as
+  before. The catalog entry carries a `file` mark (`{ field: 'contentBase64', nameField: 'fileName', typeField:
+  'contentType', maxBytes, types }`), so a host can fill the file in itself.
+- `attachmentId` is logged in the audit (a GUID).
+- Not in this version: Xero's Files API (the inbox). It needs the `files` scope, which a connection made for the
+  accounting scopes does not have.
+
 ## 0.4.0
 
 - The vendor's message on a refusal (`src/vendor-message.ts`, shared with every server): for HTTP 400 and 422 only,
