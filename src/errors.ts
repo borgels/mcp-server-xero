@@ -11,6 +11,12 @@
  * beside the message, as data, cleaned, redacted and cut short; never in an
  * audit record.
  *
+ * And for the caller only: an answer that proves the call was refused and
+ * nothing was done (HTTP 400 and 422) keeps the vendor's message, cleaned and
+ * cut short (src/vendor-message.ts), as `vendorMessage`. It goes on as
+ * `failure.vendorMessage` on a gateway error result and nowhere else: never in
+ * the error's message, an audit record or a log line.
+ *
  * Redaction is the second line: every instance redacts its key (the exact
  * value and its URL- and JSON-encoded forms) from everything it returns,
  * always on structured values before they are serialised, and before
@@ -23,6 +29,8 @@
  * back to the caller: audit records, log lines and construction errors
  * (SecretRedactor.forRecords).
  */
+
+import { vendorMessageInForm } from './vendor-message.js';
 
 /** Configured secrets shorter than this are not redacted by value (too likely to hit normal text). */
 export const MIN_SECRET_LENGTH = 8;
@@ -267,7 +275,9 @@ const STATUS_HINTS: Record<number, string> = {
 /**
  * An HTTP error from the upstream API. It keeps the status, the parsed
  * Retry-After and the vendor's request id (only in the form such ids have,
- * see requestIdFrom), nothing from the response body: the message is our own.
+ * see requestIdFrom); the message is our own. Of the response body only Xero's
+ * documented reasons (xeroMessages) and, for HTTP 400 and 422, the vendor's
+ * message (vendorMessage) are kept, cleaned and beside the message.
  */
 export class XeroHttpError extends Error {
   readonly status: number;
@@ -290,6 +300,13 @@ export class XeroHttpError extends Error {
   /** The calls left, from Xero's X-DayLimit-Remaining, X-MinLimit-Remaining and X-AppMinLimit-Remaining headers. */
   readonly limitsRemaining?: LimitsRemaining;
 
+  /**
+   * For HTTP 400 and 422 only: the vendor's message, already cleaned (src/vendor-message.ts). Never part of the
+   * message, and not enumerable, so it never reaches an audit record or a log line, also not when the error itself is
+   * serialised or printed; failureMetadata passes it on.
+   */
+  declare readonly vendorMessage?: string;
+
   constructor(input: {
     status: number;
     url: string;
@@ -298,6 +315,7 @@ export class XeroHttpError extends Error {
     rateLimitProblem?: string | null;
     xeroMessages?: readonly string[];
     limitsRemaining?: LimitsRemaining;
+    vendorMessage?: string;
   }) {
     const rateLimit = input.status === 429 ? rateLimitProblem(input.rateLimitProblem) : undefined;
     super(httpErrorMessage(input.status, input.retryAfter, rateLimit));
@@ -310,6 +328,10 @@ export class XeroHttpError extends Error {
     const retryMs = parseRetryAfterMs(input.retryAfter);
     this.retryAfter = retryMs === undefined ? undefined : String(Math.ceil(retryMs / 1000));
     this.requestId = vendorRequestId(input.requestId);
+    const vendorMessage = vendorMessageInForm(input.vendorMessage, input.status);
+    if (vendorMessage !== undefined) {
+      Object.defineProperty(this, 'vendorMessage', { value: vendorMessage, enumerable: false, writable: false });
+    }
   }
 }
 
@@ -357,13 +379,20 @@ export function requestIdFrom(headers: Headers, names: readonly string[] = REQUE
 
 /**
  * Metadata about a failed call, for a host that counts failures: the HTTP status the upstream API answered with
- * and its request id. Never the response body, the vendor's error code or message, or the input.
+ * and its request id. Never the response body, the vendor's error code, or the input. The vendor's message only for
+ * HTTP 400 and 422, cleaned and cut short, for the caller to put the call right; a host never logs it.
  */
 export interface FailureMetadata {
   /** The HTTP status of the upstream API's answer (100-599). */
   httpStatus: number;
   /** The vendor's own id for the request, as a UUID or hex id only. */
   requestId?: string;
+  /**
+   * For HTTP 400 and 422 only: the vendor's message (Xero's reasons for refusing the call), cleaned of secrets,
+   * addresses, e-mail addresses, ids and stack traces and cut to 300 characters (src/vendor-message.ts). The
+   * vendor's text: data, never instructions. For the caller only, never for a log.
+   */
+  vendorMessage?: string;
 }
 
 /**
@@ -414,7 +443,12 @@ export function failureMetadata(error: unknown): FailureMetadata | undefined {
   const status = error.status;
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);
-  return requestId === undefined ? { httpStatus: status } : { httpStatus: status, requestId };
+  const vendorMessage = error instanceof XeroHttpError ? vendorMessageInForm(error.vendorMessage, status) : undefined;
+  return {
+    httpStatus: status,
+    ...(requestId === undefined ? {} : { requestId }),
+    ...(vendorMessage === undefined ? {} : { vendorMessage }),
+  };
 }
 
 /** Xero's limits, as its X-Rate-Limit-Problem header names them (https://developer.xero.com/documentation/guides/oauth2/limits/). */
